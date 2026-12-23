@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Vayuna — Incognito</title>
+  </head>
+  <body>
+    <div id="chrome">
+      <div id="tab-strip">
+        <span id="incognito-badge" title="Incognito: nothing is recorded — no history, session, or bookmarks. Closing this window destroys the session.">&#128373; Incognito</span>
+        <div id="tabs"></div>
+        <button id="new-tab" title="New incognito tab (Ctrl+T)">+</button>
+        <div id="drag-spacer"></div>
+        <div id="window-controls">
+          <button type="button" id="win-min" title="Minimize" aria-label="Minimize"><svg viewBox="0 0 10 10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M0 5h10"/></svg></button>
+          <button type="button" id="win-max" title="Maximize" aria-label="Maximize"><svg class="icon-max" viewBox="0 0 10 10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9"/></svg><svg class="icon-restore" viewBox="0 0 10 10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="0.5" y="2.5" width="7" height="7"/><path d="M2.5 2.5v-2h7v7h-2"/></svg></button>
+          <button type="button" id="win-close" title="Close" aria-label="Close"><svg viewBox="0 0 10 10" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10"/></svg></button>
+        </div>
+      </div>
+
+      <form id="toolbar">
+        <button type="button" id="back" title="Back (Alt+Left)">&#8592;</button>
+        <button type="button" id="forward" title="Forward (Alt+Right)">&#8594;</button>
+        <button type="button" id="reload" title="Reload (Ctrl+R)">&#8635;</button>
+        <div id="omnibox-wrap">
+          <input id="omnibox" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="Search or type a URL — nothing here is recorded" />
+        </div>
+      </form>
+
+      <div id="overlay"></div>
+    </div>
+    <script type="module" src="/src/incognito.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,55 @@
+/* Incognito chrome: same layout as main, unmistakably purple/dark so the
+   window can never be confused with a normal one. Opaque, no blur.
+   Always dark regardless of the main theme setting (light theme must
+   never make an incognito window look like a normal one), so every
+   theme variable from style.css is overridden here. */
+:root {
+  color-scheme: dark;
+  --bg: #241b33;
+  --page-bg: #241b33;
+  --tab-bg: #32264a;
+  --tab-hover: #2c2142;
+  --field-bg: #1a1426;
+  --panel-bg: #2a2040;
+  --card-bg: #2a2040;
+  --text: #efeaff;
+  --text-2: #d8ccf5;
+  --muted: #b3a6d6;
+  --faint: #9a8ac2;
+  --accent: #c39bff;
+  --accent-strong: #d8bfff;
+  --accent-soft: rgba(195,155,255,.16);
+  --on-accent: #241b33;
+  --border: #4a3a6b;
+  --border-strong: rgba(195,155,255,.35);
+  --separator: rgba(195,155,255,.18);
+  --hover: #3d2f5c;
+  --hover-strong: #4a3a6b;
+  --hover-overlay: rgba(195,155,255,.12);
+  --shadow: rgba(0,0,0,.55);
+  --switch-off: #5a4a7d;
+  --switch-knob: #e6dcff;
+  --danger: #f2a0b5;
+  --warning: #f2c14e;
+  --ntp-bg: #1a1426;
+  --ntp-tile: #2a2040;
+  --ntp-tile-hover: #352a52;
+  --ntp-icon-bg: #3d2f5c;
+}
+
+#incognito-badge {
+  flex: none;
+  align-self: center;
+  margin: 0 4px 4px 2px;
+  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #241b33;
+  background: var(--accent);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+
+.tab-favicon-letter {
+  color: #241b33;
+}
