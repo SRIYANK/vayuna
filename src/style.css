@@ -1,6 +1,6 @@
-/* Chrome strip: tab strip 40px + toolbar 52px (+ bookmarks bar 24px when
-   enabled) = 92/116px, matching Rust layout (CHROME_BASE +
-   BOOKMARKS_BAR_HEIGHT). The overlay area below only exists while the
+/* Chrome strip (compact, Thorium/Helium density): tab strip 36px +
+   toolbar 44px (+ bookmarks bar 30px when visible) = 80/110px,
+   matching Rust layout (CHROME_BASE + BOOKMARKS_BAR_HEIGHT). The overlay area below only exists while the
    chrome webview is temporarily expanded for suggestions/panels/find.
    Opaque everywhere, no blur, no transparency over content. */
 /* Theme variables. Dark is the default; [data-theme="light"] on <html>
@@ -33,8 +33,10 @@
   --hover-strong: #45474c;
   --hover-overlay: rgba(255,255,255,.08);
   --shadow: rgba(0,0,0,.5);
+  --switch-on: #1e8e3e;
   --switch-off: #5f6368;
   --switch-knob: #dadce0;
+  --switch-knob-on: #ffffff;
   --danger: #f28b82;
   --warning: #f28c5a;
   --ntp-bg: #111113;
@@ -66,8 +68,10 @@
   --hover-strong: #dadce0;
   --hover-overlay: rgba(60,64,67,.08);
   --shadow: rgba(60,64,67,.32);
+  --switch-on: #137333;
   --switch-off: #bdc1c6;
   --switch-knob: #ffffff;
+  --switch-knob-on: #ffffff;
   --danger: #b3261e;
   --warning: #b06000;
   --ntp-bg: #ffffff;
@@ -120,23 +124,27 @@ button:hover {
   background: var(--hover);
 }
 
-/* --- tab strip: 40px (frameless: tabs at top, window controls right) --- */
+/* --- tab strip: 36px (frameless: tabs at top, window controls right) --- */
 #tab-strip {
   display: flex;
   align-items: flex-end;
-  gap: 4px;
-  height: 40px;
+  gap: 2px;
+  height: 36px;
   flex: none;
-  padding: 6px 8px 0;
+  padding: 4px 6px 0;
 }
 
 #tabs {
   display: flex;
   align-items: flex-end;
-  gap: 4px;
-  /* Shrink-to-fit so #new-tab sits immediately after the last tab
-     (Chrome behavior) instead of being pushed to the far right. */
-  flex: 0 1 auto;
+  gap: 2px;
+  /* Full strip width (minus drag spacer + window controls) so tabs
+     can actually grow to 240px. The previous shrink-to-fit sizing
+     (flex: 0 1 auto) collapsed the container to tab min-content and
+     tabs rendered ~110px despite a 240px basis. #new-tab is the
+     last flex child inside #tabs, so it sits immediately after the
+     last tab (Chrome behavior); free space after it is drag area. */
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -148,12 +156,17 @@ button:hover {
 .tab {
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex: 1 1 170px;
-  min-width: 92px;
-  max-width: 220px;
+  gap: 6px;
+  /* Chrome/Thorium sizing: grow to 240px max inside the full-width
+     #tabs, shrink evenly as tabs are added. min-width: 0 (with
+     .tab-title min-width: 0) lets tabs shrink past ~56px in extreme
+     counts so #new-tab is never clipped off the strip. */
+  flex: 1 1 240px;
+  min-width: 0;
+  max-width: 240px;
   height: 32px;
-  padding: 0 6px 0 10px;
+  padding: 0 4px 0 8px;
+  font-size: 12.5px;
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
@@ -183,9 +196,9 @@ button:hover {
 .tab.pinned {
   flex: none;
   min-width: 0;
-  width: 46px;
+  width: 40px;
   justify-content: center;
-  padding: 0 4px;
+  padding: 0 2px;
 }
 
 .tab.pinned .tab-title,
@@ -231,6 +244,7 @@ button:hover {
 
 .tab-title {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -244,11 +258,11 @@ button:hover {
 .tab-pin,
 .tab-close {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   padding: 0;
-  font-size: 12px;
-  line-height: 20px;
+  font-size: 11px;
+  line-height: 16px;
   color: var(--muted);
   border-radius: 5px;
   visibility: hidden;
@@ -267,10 +281,10 @@ button:hover {
 
 #new-tab {
   flex: none;
-  width: 28px;
-  height: 28px;
-  margin-bottom: 2px;
-  font-size: 16px;
+  width: 26px;
+  height: 26px;
+  margin-bottom: 3px;
+  font-size: 15px;
   color: var(--muted);
 }
 
@@ -286,24 +300,24 @@ button:hover {
   text-overflow: ellipsis;
 }
 
-/* --- toolbar: 52px --- */
+/* --- toolbar: 44px --- */
 #toolbar {
   display: flex;
   align-items: center;
-  gap: 5px;
-  height: 52px;
+  gap: 2px;
+  height: 44px;
   flex: none;
-  padding: 8px 10px;
+  padding: 6px 8px;
   background: var(--tab-bg);
   border-top: 1px solid var(--border);
 }
 
 #toolbar > button {
   flex: none;
-  height: 34px;
-  min-width: 34px;
-  padding: 0 9px;
-  font-size: 15px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 6px;
+  font-size: 14px;
   position: relative;
 }
 
@@ -313,8 +327,12 @@ button:hover {
 }
 
 #zoom-badge {
-  font-size: 12px !important;
+  font-size: 11.5px !important;
   border-color: var(--border) !important;
+  width: auto !important;
+  min-width: 30px;
+  padding: 0 7px !important;
+  border-radius: 15px !important;
 }
 
 #dl-badge {
@@ -335,10 +353,10 @@ button:hover {
   flex: 1;
   display: flex;
   align-items: center;
-  height: 34px;
+  height: 32px;
   background: var(--field-bg);
   border: 1px solid var(--border);
-  border-radius: 17px;
+  border-radius: 16px;
   overflow: hidden;
 }
 
@@ -349,7 +367,7 @@ button:hover {
 #omnibox {
   flex: 1;
   height: 100%;
-  padding: 0 6px 0 14px;
+  padding: 0 4px 0 10px;
   font-size: 13px;
   color: var(--text);
   background: transparent;
@@ -360,9 +378,9 @@ button:hover {
 
 #bookmark-btn {
   flex: none;
-  width: 34px;
-  height: 34px;
-  font-size: 16px;
+  width: 28px;
+  height: 28px;
+  font-size: 14px;
   color: var(--muted);
   border-radius: 0;
 }
@@ -371,16 +389,16 @@ button:hover {
   color: var(--accent);
 }
 
-/* --- bookmarks bar: 24px --- */
+/* --- bookmarks bar: 30px, same spec as native strip --- */
 #bookmarks-bar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 24px;
+  gap: 4px;
+  height: 30px;
   flex: none;
   padding: 0 8px;
   background: var(--tab-bg);
-  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--separator);
   overflow: hidden;
 }
 
@@ -396,26 +414,28 @@ button:hover {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 5px;
-  max-width: 180px;
-  height: 20px;
+  gap: 6px;
+  max-width: 190px;
+  height: 24px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: 12.5px;
+  line-height: 1;
   color: var(--text);
-  border-radius: 5px;
+  border-radius: 6px;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
+  user-select: none;
 }
 
-.bookmark-item:hover {
-  background: var(--hover);
-}
+.bookmark-item:hover { background: var(--hover-overlay); }
+.bookmark-item:active { background: var(--hover); }
+.bookmark-item svg { flex: none; color: var(--muted); }
 
 .bookmark-item img {
-  width: 13px;
-  height: 13px;
+  flex: none;
+  width: 16px;
+  height: 16px;
   border-radius: 3px;
 }
 
@@ -437,45 +457,78 @@ button:hover {
   overflow: hidden;
 }
 
+/* Attached under the omnibox (Helium/Chrome style): JS pins
+   left/width/top from the omnibox rect in positionSuggestions();
+   the Rust shape region matches this element's rect exactly. */
 #suggestions {
-  margin: 4px 10px;
+  position: absolute;
+  z-index: 25;
+  margin: 0;
+  padding: 6px;
   background: var(--panel-bg);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 16px;
+  box-shadow: 0 8px 24px var(--shadow);
   overflow: hidden;
 }
 
 .suggestion {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
-  height: 38px;
-  padding: 0 14px;
-  line-height: 38px;
+  height: 36px;
+  padding: 0 8px;
+  border-radius: 8px;
   white-space: nowrap;
   overflow: hidden;
   cursor: pointer;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.suggestion:hover {
+  background: var(--hover-overlay);
 }
 
 .suggestion.selected,
-.suggestion:hover {
-  background: var(--hover);
+.suggestion.selected:hover {
+  background: var(--accent-soft);
 }
 
-.suggestion .kind {
+.suggestion .s-icon {
+  position: relative;
   flex: none;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--accent);
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.suggestion .s-icon svg {
+  width: 20px;
+  height: 20px;
+}
+.suggestion .s-favicon {
+  position: absolute;
+  inset: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  background: var(--panel-bg);
 }
 
 .suggestion .s-title {
+  flex: none;
+  max-width: 55%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .suggestion .s-url {
+  flex: 1;
+  min-width: 0;
   color: var(--muted);
   font-size: 12px;
   overflow: hidden;
@@ -565,7 +618,13 @@ button:hover {
 
 #panel-body {
   flex: 1;
+  /* min-height:0 is load-bearing: without it a flex item's automatic
+     minimum size grows it past #panel, overflow:hidden clips the
+     excess, and the scrollbar/wheel have nothing to scroll (the
+     internal-page "cannot scroll" bug). */
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 8px;
 }
 
@@ -675,7 +734,7 @@ button:hover {
 #context-menu {
   position: absolute;
   top: 6px;
-  width: 260px;
+  width: 280px;
   padding: 6px;
   background: var(--panel-bg);
   border: 1px solid var(--border);
@@ -695,9 +754,9 @@ button:hover {
 .menu-item {
   display: block;
   width: 100%;
-  height: 34px;
+  height: 36px;
   padding: 0 10px;
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
@@ -709,7 +768,7 @@ button:hover {
   cursor: default;
   white-space: normal;
   height: auto;
-  min-height: 34px;
+  min-height: 36px;
 }
 
 .menu-separator {
@@ -954,7 +1013,7 @@ body.vertical .tab {
   flex: none;
   max-width: none;
   width: 100%;
-  height: 36px;
+  height: 32px;
   border-bottom: 1px solid transparent;
   border-radius: 8px;
 }
@@ -1129,36 +1188,38 @@ body.sidepanel-mode #overlay {
 
 /* --- Thorium/Chrome polish --- */
 .dev-only, #args-badge { display: none !important; }
-#tab-strip { background: var(--bg); padding: 6px 8px 0; }
-.tab { border: none; border-radius: 10px 10px 0 0; color: var(--text-2); height: 34px; }
+#tab-strip { background: var(--bg); padding: 4px 6px 0; }
+.tab { border: none; border-radius: 8px 8px 0 0; color: var(--text-2); height: 32px; }
 .tab:hover { background: var(--tab-hover); }
 .tab.active { background: var(--tab-bg); color: var(--text); box-shadow: 0 1px 0 var(--tab-bg); }
 .tab-close, .tab-pin { border-radius: 50%; }
 .tab-close:hover, .tab-pin:hover { background: var(--hover-strong); color: var(--text); }
 #new-tab { border-radius: 50%; color: var(--text-2); }
 #new-tab:hover { background: var(--hover); }
-#toolbar { background: var(--tab-bg); height: 52px; padding: 6px 8px; gap: 2px; }
+#toolbar { background: var(--tab-bg); height: 44px; padding: 6px 8px; gap: 4px; }
 #toolbar button {
-  width: 36px; height: 36px; flex: none;
+  width: 32px; height: 32px; flex: none;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 50%; color: var(--text); position: relative;
 }
-#toolbar button:hover { background: var(--hover-strong); }
+#toolbar button:hover { background: var(--hover-overlay); }
+#toolbar button:active { background: var(--hover); }
 #toolbar button:disabled { color: var(--faint); background: transparent; }
 #omnibox-wrap {
-  background: var(--field-bg); border: 1px solid transparent; border-radius: 20px;
-  height: 36px; margin: 0 6px; padding: 0 6px 0 14px;
+  background: var(--field-bg); border: 1px solid transparent; border-radius: 16px;
+  height: 32px; margin: 0 4px; padding: 0 4px 0 8px;
 }
+#toolbar button svg { width: 20px; height: 20px; flex: none; }
 #omnibox-wrap:focus-within { background: var(--field-bg); border-color: var(--accent); box-shadow: 0 1px 6px var(--shadow); }
-#omnibox { background: transparent; border: none; font-size: 14px; color: var(--text); }
-#bookmark-btn { width: 30px !important; height: 30px !important; }
-#bookmarks-bar { background: var(--tab-bg); height: 24px; padding: 0 10px 4px; border-bottom: 1px solid var(--border); }
+#omnibox { background: transparent; border: none; font-size: 13px; color: var(--text); }
+#bookmark-btn { width: 32px !important; height: 32px !important; border-radius: 50%; }
+#bookmark-btn svg { width: 20px; height: 20px; }
+#bookmarks-bar { background: var(--tab-bg); height: 30px; padding: 0 8px; border-bottom: 1px solid var(--separator); }
 #dl-badge {
   position: absolute; top: 2px; right: 2px; min-width: 14px; height: 14px;
   padding: 0 3px; border-radius: 7px; background: var(--accent); color: var(--on-accent);
   font-size: 10px; font-weight: 700; line-height: 14px; text-align: center;
 }
-#suggestions { background: var(--tab-bg); border-radius: 0 0 16px 16px; margin: 0 54px; padding: 6px 0; box-shadow: 0 4px 16px var(--shadow); }
 
 /* Overlay itself is transparent: only its children (panel, menu,
    suggestions, find bar) paint. A panel-bg overlay turned the tab
@@ -1207,19 +1268,29 @@ body.sidepanel-mode #overlay {
 .set-row input[type="range"] { flex: none; width: 160px; accent-color: var(--accent); }
 .set-value { flex: none; font-size: 13px; color: var(--muted); text-align: right; }
 .set-args { max-width: 300px; word-break: break-all; font-family: Consolas, monospace; font-size: 11px; }
-/* Chrome-style toggle switch */
+/* Chrome-style toggle switch: green/saturated-accent ON track +
+   white knob, neutral grey OFF (same palette as native menu
+   switches; --switch-on set per accent in applyAccent). */
 .set-switch {
   appearance: none; flex: none; width: 36px; height: 20px; margin: 0;
-  border-radius: 10px; background: var(--switch-off); position: relative;
-  cursor: pointer; transition: background .15s;
+  border: none; border-radius: 10px; background: var(--switch-off);
+  position: relative; cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,.22);
+  transition: background .15s, filter .15s;
 }
 .set-switch::after {
   content: ""; position: absolute; top: 2px; left: 2px;
   width: 16px; height: 16px; border-radius: 50%;
-  background: var(--switch-knob); transition: left .15s, background .15s;
+  background: var(--switch-knob);
+  box-shadow: 0 1px 2px rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.18);
+  transition: left .15s, background .15s;
 }
-.set-switch:checked { background: var(--accent); }
-.set-switch:checked::after { left: 18px; background: var(--on-accent); }
+.set-switch:hover { filter: brightness(1.14); }
+.set-switch:active { filter: brightness(.86); }
+.set-switch:checked { background: var(--switch-on); }
+.set-switch:checked::after { left: 18px; background: var(--switch-knob-on); }
+.set-switch:disabled { opacity: .45; cursor: default; filter: none; }
+.set-switch:focus-visible { outline: 2px solid var(--switch-on); outline-offset: 2px; }
 .set-about-head { display: flex; align-items: center; gap: 16px; padding: 10px 0 14px; border-bottom: 1px solid var(--border); }
 .set-about-name { font-size: 20px; letter-spacing: .35em; font-weight: 600; color: var(--text); }
 #panel.full .set-card .list-row { max-width: none; margin: 0 -20px; padding: 12px 20px; background: transparent; }
@@ -1240,17 +1311,26 @@ body.sidepanel-mode #overlay {
   background: var(--ntp-bg);
   color: var(--text);
 }
+/* Vertically centred in the content area (native local-page tab
+   and fallback overlay alike): inner is at least the viewport
+   height and centres its column; when tiles expand past the
+   viewport it grows and scrolls normally, top reachable. The old
+   4vh top padding left the whole block top-heavy with a large
+   empty bottom half — the "NT not aligned" report. */
 .ntp-inner {
-  max-width: 760px; margin: 0 auto; padding: 4vh 24px 32px;
-  display: flex; flex-direction: column; align-items: center; text-align: center;
+  max-width: 760px; margin: 0 auto; padding: 28px 24px;
+  min-height: 100%;
+  display: flex; flex-direction: column; align-items: center;
+  justify-content: center; text-align: center;
 }
+.ntp-logo-wrap { line-height: 0; }
 .ntp-wordmark {
   margin-top: 14px; font-size: 34px; font-weight: 700;
   letter-spacing: .45em; text-indent: .45em; color: var(--text);
 }
 .ntp-tagline { margin-top: 6px; font-size: 13px; color: var(--muted); }
 .ntp-prompt {
-  margin-top: 36px; width: 100%; max-width: 620px;
+  margin-top: 32px; width: 100%; max-width: 680px;
   display: flex; align-items: center; gap: 10px;
   background: var(--field-bg); border: 1px solid var(--border);
   border-radius: 24px; padding: 13px 18px;
@@ -1264,8 +1344,26 @@ body.sidepanel-mode #overlay {
 }
 #ntp-input::placeholder { color: var(--faint); }
 .ntp-tiles {
-  margin-top: 34px; display: flex; flex-wrap: wrap; gap: 12px;
-  justify-content: center; max-width: 680px;
+  /* Fixed 5-column grid aligned to the search pill width
+     (5*104 + 4*12 gaps + ... = 568 content, centred in 680):
+     rows/columns line up instead of flex-wrap ragged edges.
+     14 tiles + Show More = exactly 3 full rows. */
+  margin-top: 30px; display: grid; gap: 12px;
+  grid-template-columns: repeat(5, 104px);
+  justify-content: center; width: 100%; max-width: 680px;
+}
+@media (max-width: 640px) {
+  .ntp-tiles { grid-template-columns: repeat(4, 104px); }
+}
+@media (max-width: 520px) {
+  .ntp-tiles { grid-template-columns: repeat(3, 104px); }
+  .ntp-wordmark { font-size: 28px; }
+}
+@media (max-height: 760px) {
+  .ntp-inner { padding-top: 16px; padding-bottom: 16px; }
+  .ntp-prompt { margin-top: 22px; }
+  .ntp-tiles { margin-top: 20px; }
+  .ntp-status { margin-top: 18px; }
 }
 .ntp-tile {
   width: 104px; padding: 14px 8px 10px; border-radius: 12px;
@@ -1322,7 +1420,7 @@ a { color: var(--accent); }
 /* minified toolbar dropdowns */
 #dropdown {
   position: absolute; top: 2px; right: 8px; width: 360px;
-  max-height: calc(100vh - 120px); display: flex; flex-direction: column;
+  max-height: calc(100vh - 106px); display: flex; flex-direction: column;
   background: var(--panel-bg); border: 1px solid var(--border); border-radius: 12px;
   box-shadow: 0 12px 32px var(--shadow); overflow: hidden; z-index: 30;
 }
@@ -1333,7 +1431,7 @@ a { color: var(--accent); }
 .dd-body { overflow-y: auto; padding: 6px; }
 .dd-row {
   display: flex; align-items: center; gap: 10px;
-  padding: 9px 10px; border-radius: 8px;
+  padding: 10px 12px; border-radius: 8px; font-size: 14px;
 }
 .dd-row.clickable { cursor: pointer; }
 .dd-row.clickable:hover { background: var(--hover); }
@@ -1348,7 +1446,7 @@ a { color: var(--accent); }
 #menu-btn { flex: 0 0 auto; }
 #site-info-btn {
   flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
-  width: 28px; height: 28px; margin-left: 2px; border: 0; border-radius: 999px;
+  width: 24px; height: 24px; margin-left: 0; border: 0; border-radius: 999px;
   background: transparent; color: var(--muted); cursor: pointer;
 }
 #site-info-btn:hover { background: var(--hover-overlay); color: var(--text); }
@@ -1364,18 +1462,19 @@ a { color: var(--accent); }
 }
 #dl-progress-fill.indeterminate { animation: dl-slide 1.1s ease-in-out infinite alternate; }
 @keyframes dl-slide { from { margin-left: 0; } to { margin-left: 60%; } }
-#dropdown.main-menu { width: 308px; right: 8px; }
-#dropdown.site-info { left: 54px; right: auto; }
-.main-menu-body { padding: 6px; max-height: calc(100vh - 120px); overflow-y: auto; }
+#dropdown.main-menu { width: 340px; right: 8px; }
+/* left is set from the measured omnibox rect in toggleDropdown(). */
+#dropdown.site-info { right: auto; }
+.main-menu-body { padding: 6px; max-height: calc(100vh - 106px); overflow-y: auto; }
 .main-menu-item {
   display: flex; align-items: center; gap: 12px; width: 100%;
-  padding: 7px 10px; border: 0; border-radius: 8px; background: transparent;
-  color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
+  height: 36px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--text); font: inherit; font-size: 14px; text-align: left; cursor: pointer;
 }
 .main-menu-item:hover:not(:disabled) { background: var(--hover-overlay); }
-.main-menu-item svg { flex: 0 0 auto; color: var(--muted); }
+.main-menu-item svg { flex: 0 0 auto; width: 20px; height: 20px; color: var(--muted); }
 .mm-label { flex: 1 1 auto; }
-.mm-shortcut { color: var(--muted); font-size: 11.5px; }
+.mm-shortcut { color: var(--muted); font-size: 12.5px; }
 .menu-separator { height: 1px; margin: 6px 4px; background: var(--separator); }
 .main-menu-zoom {
   display: flex; align-items: center; gap: 8px; padding: 8px 10px 4px;
@@ -1407,10 +1506,10 @@ a { color: var(--accent); }
 #drag-spacer { flex: 1 1 auto; align-self: stretch; min-width: 12px; }
 #window-controls {
   display: flex; flex: none; align-self: stretch;
-  margin: -6px -8px 0 4px;
+  margin: -4px -6px 0 2px;
 }
 #window-controls button {
-  width: 46px; height: auto; padding: 0;
+  width: 44px; height: auto; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border: none; border-radius: 0; color: var(--text); background: transparent;
 }
@@ -1422,7 +1521,7 @@ body.maximized #window-controls .icon-restore { display: block; }
 body.fullscreen #window-controls { display: none; }
 body.vertical #drag-spacer { display: none; }
 body.vertical #window-controls {
-  order: -1; height: 36px; margin: -8px -8px 2px;
+  order: -1; height: 32px; margin: -8px -8px 2px;
   justify-content: flex-end;
 }
 body.vertical #window-controls button { width: 42px; }
@@ -1435,12 +1534,13 @@ body.vertical #window-controls button { width: 42px; }
 
 .bookmark-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bookmark-overflow {
-  flex: none; margin-left: auto; width: 28px; height: 20px;
+  flex: none; margin-left: auto; width: 28px; height: 24px;
   display: flex; align-items: center; justify-content: center;
-  background: transparent; border: none; border-radius: 10px;
+  background: transparent; border: none; border-radius: 6px;
   color: var(--muted); cursor: pointer;
 }
-.bookmark-overflow:hover { background: var(--hover); color: var(--accent); }
+.bookmark-overflow:hover { background: var(--hover-overlay); color: var(--text); }
+.bookmark-overflow:active { background: var(--hover); }
 .gpu-extra-controls { flex: none; display: flex; gap: 8px; align-items: center; }
 .gpu-extra-controls input {
   width: 300px; height: 34px; padding: 0 10px; font-size: 12px;
@@ -1500,11 +1600,11 @@ body.vertical #window-controls button { width: 42px; }
 #pinned-extensions { display: flex; align-items: center; gap: 2px; flex: none; }
 #pinned-extensions:empty { display: none; }
 .pinned-ext-btn {
-  flex: none; width: 34px; height: 34px; padding: 0;
+  flex: none; width: 30px; height: 30px; padding: 0;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 8px; position: relative;
 }
-.pinned-ext-btn img, .ext-icon { width: 18px; height: 18px; border-radius: 4px; flex: none; }
+.pinned-ext-btn img, .ext-icon { width: 16px; height: 16px; border-radius: 4px; flex: none; }
 .ext-letter {
   flex: none; width: 18px; height: 18px; line-height: 18px; text-align: center;
   font-size: 11px; font-weight: 700; color: var(--on-accent);
@@ -1550,3 +1650,169 @@ body.app-mode #tab-strip {
 .address-form input:focus { border-color: var(--accent); }
 .address-form .addr-wide { grid-column: 1 / -1; }
 @media (max-width: 700px) { .address-form { grid-template-columns: 1fr; } }
+
+/* Renderer/GPU crash recovery state (ProcessFailed auto-reload). */
+.tab.crashed .tab-title { color: var(--danger, #e5534b); font-style: italic; }
+.tab.crashed { opacity: 0.85; }
+
+/* --- task manager (vayuna://taskmanager) --- */
+.tm-wrap { max-width: 860px; }
+.tm-groups {
+  display: flex; gap: 4px; margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.tm-group-btn {
+  background: none; border: none; border-bottom: 2px solid transparent;
+  color: var(--muted); font: inherit; font-size: 13px; font-weight: 600;
+  padding: 8px 12px; cursor: pointer; margin-bottom: -1px;
+}
+.tm-group-btn:hover { color: var(--text); }
+.tm-group-btn.tm-group-active {
+  color: var(--text); border-bottom-color: var(--accent);
+}
+.tm-empty { color: var(--muted); text-align: center; padding: 18px 10px; }
+.tm-totals { font-size: 14px; color: var(--text); margin-bottom: 12px; }
+.tm-totals .tm-source { color: var(--muted); font-size: 12px; }
+.tm-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tm-table th {
+  text-align: left; font-weight: 600; color: var(--muted);
+  padding: 8px 10px; border-bottom: 1px solid var(--border);
+  white-space: nowrap; user-select: none;
+}
+.tm-table th[data-sort] { cursor: pointer; }
+.tm-table th[data-sort]:hover { color: var(--text); }
+.tm-table th.tm-sorted { color: var(--text); }
+.tm-table th.tm-sorted::after { content: " " attr(data-dir); font-size: 10px; }
+.tm-table td {
+  padding: 8px 10px; border-bottom: 1px solid var(--separator);
+  color: var(--text); vertical-align: middle;
+}
+.tm-table tbody tr:hover { background: var(--hover-overlay); }
+.tm-table .tm-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tm-table th.tm-num { text-align: right; }
+.tm-table .tm-pid { color: var(--muted); }
+.tm-table .tm-task { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-sub {
+  font-size: 11px; color: var(--muted); margin-top: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.tm-kind {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+  margin-right: 8px; background: var(--faint); vertical-align: baseline;
+}
+.tm-kind-browser { background: var(--accent); }
+.tm-kind-renderer { background: #7fb069; }
+.tm-kind-gpu { background: #e0a458; }
+.tm-kind-utility, .tm-kind-sandbox, .tm-kind-ppapi { background: var(--switch-off); }
+.tm-act { text-align: right; white-space: nowrap; width: 1%; }
+.tm-end {
+  height: 26px; padding: 0 10px; font-size: 12px;
+  border: 1px solid var(--border); color: var(--text);
+}
+.tm-end:hover:not(:disabled) { background: var(--hover); border-color: var(--danger); color: var(--danger); }
+.tm-end:disabled { opacity: .5; cursor: default; }
+.tm-note { margin-top: 12px; line-height: 1.5; }
+.ubo-offer {
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--card-bg); margin-bottom: 14px; cursor: default;
+}
+.ubo-offer .primary-btn, .ubo-offer .row-btn { flex: none; }
+
+/* --- internal-page tabs: page fills the content viewport ---
+   Native chrome owns the strip; this webview is only the page.
+   Tab strip / toolbar / bookmarks bar DOM is present (same skeleton
+   as index.html) but never shown or laid out. */
+body.internal-only {
+  background: var(--page-bg);
+}
+body.internal-only #tab-strip,
+body.internal-only #toolbar,
+body.internal-only #bookmarks-bar,
+body.internal-only #sidepanel-root {
+  display: none !important;
+}
+/* Strip-owned transient layers never show in an internal tab
+   (the notice/context menu and find bar still do). */
+body.internal-only #dropdown,
+body.internal-only #suggestions,
+body.internal-only #ext-popup-frame {
+  display: none !important;
+}
+body.internal-only #chrome {
+  height: 100vh;
+}
+body.internal-only #overlay {
+  flex: 1 1 auto;
+  height: auto;
+  max-height: none;
+  min-height: 0;
+  background: var(--page-bg);
+}
+body.internal-only #panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+/* The one scroll container of an internal tab: wheel, scrollbar drag
+   and keyboard (PageUp/Down/Space after click) all target it. */
+body.internal-only #panel-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+body.internal-only #panel-body::-webkit-scrollbar { width: 12px; }
+body.internal-only #panel-body::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 6px;
+  border: 3px solid var(--page-bg);
+}
+body.internal-only #panel-body::-webkit-scrollbar-track { background: transparent; }
+/* A tab has no panel close button; the native strip closes the tab.
+   (Internal pages already hide the whole header via #panel.internal;
+   panel routes keep title/actions, e.g. reader A-/A+.) */
+body.internal-only #panel-close {
+  display: none;
+}
+body.internal-only #ntp {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+/* Overlay bg is --page-bg; NTP paints its own bg edge to edge so
+   no mismatched frame shows around the centred column. */
+body.internal-only #overlay:has(> #ntp:not([hidden])) {
+  background: var(--ntp-bg);
+}
+body.internal-only #context-menu {
+  top: 12px;
+}
+body.internal-only #find-bar {
+  border-radius: 0;
+  border-bottom: 1px solid var(--border);
+}
+body.internal-only #consent-banner,
+body.internal-only #permission-bar {
+  margin: 10px 10px 0;
+}
+/* Panel-route content (vault / workspaces / tabsearch / addresses /
+   extensions install rows) sits in the same centered 680px column
+   as the full-page internal lists instead of stretching edge to edge. */
+body.internal-only #panel.full #panel-body > .ext-install,
+body.internal-only #panel.full #panel-body > .hint,
+body.internal-only #panel.full #panel-body > .ext-hint,
+body.internal-only #panel.full #panel-body > #ext-result,
+body.internal-only #panel.full #panel-body > #vault-msg,
+body.internal-only #panel.full #panel-body > #vault-entries,
+body.internal-only #panel.full #panel-body > #ws-msg,
+body.internal-only #panel.full #panel-body > #ws-list,
+body.internal-only #panel.full #panel-body > #ts-results,
+body.internal-only #panel.full #panel-body > #addr-picker,
+body.internal-only #panel.full #panel-body > #addr-msg,
+body.internal-only #panel.full #panel-body > h3.settings-h {
+  max-width: 680px;
+  margin-left: auto;
+  margin-right: auto;
+}

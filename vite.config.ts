@@ -10,6 +10,7 @@ export default defineConfig(async () => ({
       input: {
         main: "index.html",
         incognito: "incognito.html",
+        internal: "internal.html",
       },
     },
   },

@@ -48,6 +48,7 @@ function faviconUrl(url: string): string | null {
 
 function render(next: IncognitoSnapshot) {
   snap = next;
+  const newTabBtn = tabsEl.querySelector("#new-tab");
   tabsEl.innerHTML = "";
   for (const tab of snap.tabs) {
     const el = document.createElement("div");
@@ -108,6 +109,7 @@ function render(next: IncognitoSnapshot) {
     });
     tabsEl.appendChild(el);
   }
+  if (newTabBtn) tabsEl.appendChild(newTabBtn);
 
   const tab = activeTab();
   if (document.activeElement !== omnibox) {

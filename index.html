@@ -8,8 +8,7 @@
   <body>
     <div id="chrome">
       <div id="tab-strip">
-        <div id="tabs"></div>
-        <button id="new-tab" title="New tab (Ctrl+T)">+</button>
+        <div id="tabs"><button id="new-tab" title="New tab (Ctrl+T)">+</button></div>
         <span id="args-badge" title="WebView2 browser arguments in use"></span>
         <span id="app-title" hidden></span>
         <div id="drag-spacer"></div>
@@ -73,7 +72,7 @@
             <span id="panel-actions"></span>
             <button type="button" id="panel-close" title="Close (Esc)">&#10005;</button>
           </div>
-          <div id="panel-body"></div>
+          <div id="panel-body" tabindex="-1"></div>
         </div>
       </div>
     </div>

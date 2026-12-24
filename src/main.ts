@@ -3,7 +3,17 @@ import { listen } from "@tauri-apps/api/event";
 import "./style.css";
 import { initWindowControls } from "./window-controls";
 
-initWindowControls();
+// Phase 3 (native chrome): internal pages / panels / NTP are real
+// local-page tabs loading internal.html#<page> in the content renderer
+// (webview label internal-*). The same bundle still serves the web
+// chrome strip from index.html as the fallback; IS_INTERNAL switches
+// this instance to "page only" — no tab strip / toolbar / bookmarks
+// bar, no set_overlay, the panel/NTP fills the whole viewport.
+const IS_INTERNAL =
+  location.pathname.endsWith("internal.html") ||
+  document.body.classList.contains("internal-only");
+if (IS_INTERNAL) document.body.classList.add("internal-only");
+if (!IS_INTERNAL) initWindowControls();
 
 // Apply the cached resolved theme immediately so a light-theme profile
 // does not flash dark before the first snapshot arrives. The snapshot
@@ -46,6 +56,7 @@ interface Tab {
   audio: boolean;
   muted: boolean;
   scrollY: number;
+  crashed?: boolean;
 }
 
 interface Settings {
@@ -70,6 +81,7 @@ interface Settings {
   consentFilterUpdates: boolean;
   consentCrashReports: boolean;
   verticalTabs: boolean;
+  nativeChrome?: boolean;
   splitRatio: number;
   sidePanelOpen: boolean;
   vaultAutolockMins: number;
@@ -93,6 +105,9 @@ interface Settings {
   startupMode: string;
   customSearchUrl: string;
   clearOnExit: boolean;
+  uboOfferDismissed: boolean;
+  memorySaverLevel: string; // "balanced" | "aggressive"
+  reduceSiteIsolation: boolean;
 }
 
 interface TabGroup {
@@ -207,6 +222,7 @@ interface Snapshot {
   bookmarksBarVisible: boolean;
   defaultZoomFactor: number;
   appMode: boolean;
+  nativeChrome?: boolean;
 }
 
 interface VaultEntry {
@@ -283,6 +299,7 @@ type PanelKind =
   | "tabsearch"
   | "reading"
   | "sitesettings"
+  | "taskmanager"
   | "addresses"
   | null;
 let panelKind: PanelKind = null;
@@ -292,13 +309,21 @@ let menuX = 0;
 let menuOpenedAt = 0;
 let suggestions: Suggestion[] = [];
 let suggestionIndex = -1;
-let suggestionTimer: number | undefined;
+let suggestionQuery = "";
+let suggestionSeq = 0;
+/// Exact rendered rect of the suggestions dropdown (CSS px, window
+/// coords). The Rust shape region must match this — no wider, no
+/// offset — or the reveal paints a dark bar beyond the rows.
+let suggestionRect = { x: 0, width: 0, revealHeight: 0 };
 type DropdownKind = "extensions" | "downloads" | "bookmarks" | "overflow" | "folder" | "main" | "siteinfo" | null;
 let folderBookmarks: Bookmark[] = [];
 let folderName = "";
 let overflowBookmarks: Bookmark[] = [];
 let dropdownKind: DropdownKind = null;
 let dropdownHeight = 0;
+/// Site-info dropdown anchor x, measured from the omnibox rect when
+/// opened (compact toolbar widths make a hardcoded offset wrong).
+let siteInfoX = 8;
 let dropdownOpenedAt = 0;
 // Extension toolbar popup: Rust owns the popup webview; the frontend
 // reveals a shaped overlay frame of exactly its rect (+4px border).
@@ -311,9 +336,9 @@ function activeTab(): Tab | undefined {
   return snap?.tabs.find((t) => t.id === snap?.activeId);
 }
 
-type InternalPage = "settings" | "downloads" | "history" | "extensions" | "bookmarks" | "benchmark" | "reading" | "sitesettings";
+type InternalPage = "settings" | "downloads" | "history" | "extensions" | "bookmarks" | "benchmark" | "reading" | "sitesettings" | "taskmanager";
 const INTERNAL_PAGES: InternalPage[] = [
-  "settings", "downloads", "history", "extensions", "bookmarks", "benchmark", "reading", "sitesettings",
+  "settings", "downloads", "history", "extensions", "bookmarks", "benchmark", "reading", "sitesettings", "taskmanager",
 ];
 
 function internalPageOf(url: string | undefined): InternalPage | null {
@@ -328,9 +353,95 @@ function activeInternalPage(): InternalPage | null {
   return internalPageOf(activeTab()?.url);
 }
 
+// Hash routes for internal.html#<page>: the vayuna:// internal pages,
+// the new tab page, and the former overlay panels (each has a renderer
+// already, so each becomes a real internal page tab in native mode).
+type InternalPanelPage =
+  | "vault" | "workspaces" | "tabsearch" | "reader" | "addresses" | "consent";
+type InternalRoute = InternalPage | "newtab" | InternalPanelPage;
+const INTERNAL_ROUTES: InternalRoute[] = [
+  ...INTERNAL_PAGES,
+  "newtab",
+  "vault", "workspaces", "tabsearch", "reader", "addresses", "consent",
+];
+const INTERNAL_ROUTE_TITLES: Record<InternalRoute, string> = {
+  settings: "Settings",
+  downloads: "Downloads",
+  history: "History",
+  extensions: "Extensions",
+  bookmarks: "Bookmarks",
+  benchmark: "Benchmark",
+  reading: "Reading list",
+  sitesettings: "Site settings",
+  taskmanager: "Task manager",
+  newtab: "New tab",
+  vault: "Password vault",
+  workspaces: "Workspaces",
+  tabsearch: "Search tabs",
+  reader: "Reader",
+  addresses: "Fill address",
+  consent: "Welcome to Vayuna",
+};
+
+/// Exact routing: internal.html#settings (a leading "#/" is tolerated,
+/// anything after the page name is ignored). Missing/unknown -> newtab.
+function parseInternalRoute(hash: string = location.hash): InternalRoute {
+  const m = /^#\/?([a-z]+)/.exec(hash.trim().toLowerCase());
+  return m && (INTERNAL_ROUTES as string[]).includes(m[1])
+    ? (m[1] as InternalRoute)
+    : "newtab";
+}
+
+let internalRoute: InternalRoute | null = IS_INTERNAL
+  ? parseInternalRoute()
+  : null;
+/// True once the route has rendered with a snapshot available (or the
+/// route needs no snapshot), so snapshot renders don't rebuild it and
+/// lose scroll/focus/typed input.
+let internalRouteRendered = false;
+/// Workspaces route: rebuild only when the workspace list / active
+/// workspace actually changes (switching from this page included).
+let internalWorkspacesSig = -1;
+function workspacesSig(): number {
+  return sigHash([
+    snap?.activeWorkspace,
+    ...(snap?.workspaces ?? []).flatMap((w) => [w.name, w.tabCount]),
+  ]);
+}
+
+/// Is this internal tab the snapshot's active tab? Used to keep
+/// broadcast events (shortcuts) from acting in every open internal
+/// tab at once. Accepts both logical (vayuna://settings) and actual
+/// (internal.html#settings) tab URLs from Rust.
+function internalRouteIsActiveTab(): boolean {
+  if (!IS_INTERNAL || !snap || !internalRoute) return false;
+  const tab = activeTab();
+  if (!tab) return false;
+  if (internalRoute === "newtab") {
+    return (
+      tab.url === "about:blank" ||
+      tab.url === "vayuna://newtab" ||
+      tab.url.includes("internal.html#newtab")
+    );
+  }
+  return (
+    activeInternalPage() === internalRoute ||
+    tab.url === `vayuna://${internalRoute}` ||
+    tab.url.includes(`internal.html#${internalRoute}`)
+  );
+}
+
 /// Panel actually on screen: an explicit panel, else the internal page
-/// of the active tab (chrome://settings-style tab).
+/// of the active tab (chrome://settings-style tab). In internal mode
+/// the hash route is the truth — the snapshot's active tab may be a
+/// different tab entirely while this one sits in the background.
 function effectivePanelKind(): PanelKind {
+  if (IS_INTERNAL) {
+    return (
+      panelKind ??
+      (internalRoute && internalRoute !== "newtab" ? internalRoute : null)
+    );
+  }
   return panelKind ?? activeInternalPage();
 }
 
@@ -358,10 +469,11 @@ function escapeHtml(s: string): string {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
-const VAYUNA_VERSION = "0.9.0";
+const VAYUNA_VERSION = "1.0.0-beta.1";
 
 const GITHUB_URL = "https://github.com/SRIYANK";
 
@@ -423,6 +535,19 @@ function applyAccent(name: string | undefined) {
   root.setProperty("--accent-strong", a.strong);
   root.setProperty("--accent-soft", a.soft);
   root.setProperty("--on-accent", a.on);
+  // Toggle ON track: saturated accent (deepened in dark so the
+  // white knob reads); neutral accent falls back to Chrome green,
+  // matching native toggle_colors().
+  const light = resolvedTheme() === "light";
+  const switchOn =
+    currentAccent === "neutral"
+      ? light
+        ? "#137333"
+        : "#1e8e3e"
+      : light
+        ? a.accent
+        : `color-mix(in srgb, ${a.accent} 72%, black)`;
+  root.setProperty("--switch-on", switchOn);
 }
 
 /// Theme setting "dark" | "light" | "system". System follows the
@@ -490,6 +615,15 @@ function setOverlay(
   force = false,
   shape: { x: number; width: number } | null = null,
 ) {
+  // Internal tab: this webview IS the content area. There is no chrome
+  // strip to expand and no region to shape — never invoke set_overlay.
+  if (IS_INTERNAL) {
+    document.documentElement.style.setProperty(
+      "--overlay-h",
+      `${window.innerHeight}px`,
+    );
+    return;
+  }
   document.documentElement.style.setProperty("--overlay-h", `${height}px`);
   const shapeKey = shape ? `${shape.x}:${shape.width}` : "";
   if (height === overlayHeight && shapeKey === overlayShape && !force) return;
@@ -523,9 +657,12 @@ const FULL_PANELS = new Set([
 ]);
 
 function stripHeight(): number {
+  // Internal tab: strip DOM is display:none (offsetHeight 0 would hit
+  // the ||36 / ||44 fallbacks and shrink every overlay by 80px).
+  if (IS_INTERNAL) return 0;
   return (
-    ($("#tab-strip").offsetHeight || 40) +
-    ($("#toolbar").offsetHeight || 52) +
+    ($("#tab-strip").offsetHeight || 36) +
+    ($("#toolbar").offsetHeight || 44) +
     ($("#bookmarks-bar").offsetHeight || 0)
   );
 }
@@ -555,6 +692,7 @@ function fullOverlayHeight(): number {
 }
 
 function panelHeight(): number {
+  if (IS_INTERNAL) return window.innerHeight;
   if (panelKind === "reader") return clampOverlay(READER_HEIGHT);
   if (panelKind && FULL_PANELS.has(panelKind)) return fullOverlayHeight();
   return clampOverlay(PANEL_HEIGHT);
@@ -563,6 +701,9 @@ function panelHeight(): number {
 /// Terminal new-tab page shows when the active tab is about:blank and
 /// nothing else (panel/menu/suggestions/find) is using the overlay.
 function ntpShouldShow(): boolean {
+  // Internal tab: the hash route alone decides (the active tab in the
+  // snapshot may be some other tab; vertical/app mode are strip modes).
+  if (IS_INTERNAL) return internalRoute === "newtab" && !panelKind;
   if (IS_SIDEPANEL || !snap || panelKind || snap.settings.verticalTabs || snap.appMode) return false;
   if (!contextMenu.hidden || suggestions.length > 0 || !findBar.hidden)
     return false;
@@ -571,8 +712,51 @@ function ntpShouldShow(): boolean {
   return !!tab && tab.url === "about:blank";
 }
 
+/// Pin the suggestions dropdown exactly under the omnibox: same left,
+/// same width, 6px below the omnibox pill (Helium/Chrome style).
+/// Measured from live rects, so bookmarks-bar mode, pinned-extension
+/// buttons, home button, zoom badge, window resize and vertical-tabs
+/// all stay correct. Top is relative to #overlay, whose top is the
+/// strip bottom. It must never go negative: #overlay is
+/// overflow:hidden, so a card overlapping the bookmarks bar (the old
+/// negative-top design) had its top row clipped at the strip bottom.
+/// Clamp to 6px below the strip bottom instead — with the bookmarks
+/// bar visible the card sits fully below it; hidden, it sits 6px
+/// below the toolbar, same as the other dropdowns.
+function positionSuggestions() {
+  // Internal tab: omnibox is hidden (zero rect) — never position from it.
+  if (IS_INTERNAL || suggestionsEl.hidden) return;
+  const wrap = $("#omnibox-wrap").getBoundingClientRect();
+  const overlay = $("#overlay").getBoundingClientRect();
+  const left = Math.round(wrap.left - overlay.left);
+  const width = Math.round(wrap.width);
+  const top = Math.max(6, Math.round(wrap.bottom - overlay.top) + 6);
+  suggestionsEl.style.left = `${left}px`;
+  suggestionsEl.style.width = `${width}px`;
+  suggestionsEl.style.top = `${top}px`;
+  suggestionRect = {
+    x: Math.round(wrap.left),
+    width,
+    // Reveal height is measured from the strip bottom (overlay top)
+    // to the dropdown's bottom edge + 4px, never the element height
+    // alone (top includes the 6px gap below the strip).
+    revealHeight: Math.max(0, top + suggestionsEl.offsetHeight + 4),
+  };
+}
+
 /// The chrome webview expands by the tallest visible overlay component.
 function updateOverlay(force = false) {
+  if (IS_INTERNAL) {
+    // No-op-ish: keep NTP visibility in sync with the route and the
+    // overlay CSS var at full height; panel/NTP fill the viewport via
+    // CSS (body.internal-only). No set_overlay invoke, ever.
+    ntpEl.hidden = !ntpShouldShow();
+    document.documentElement.style.setProperty(
+      "--overlay-h",
+      `${window.innerHeight}px`,
+    );
+    return;
+  }
   const showNtp = ntpShouldShow();
   ntpEl.hidden = !showNtp;
   const internal = !panelKind ? activeInternalPage() : null;
@@ -582,8 +766,10 @@ function updateOverlay(force = false) {
   if (panelKind) height = Math.max(height, panelHeight());
   if (dropdownKind) height = Math.max(height, clampOverlay(dropdownHeight));
   if (!findBar.hidden) height = Math.max(height, measuredOverlay(findBar));
-  if (suggestions.length > 0)
-    height = Math.max(height, measuredOverlay(suggestionsEl));
+  if (suggestions.length > 0) {
+    positionSuggestions();
+    height = Math.max(height, clampOverlay(suggestionRect.revealHeight));
+  }
   if (!permissionBar.hidden)
     height = Math.max(height, measuredOverlay(permissionBar));
   if (!consentBanner.hidden)
@@ -605,14 +791,15 @@ function updateOverlay(force = false) {
       // Union rect so a notice/menu next to the popup is not clipped
       // by the popup-shaped reveal.
       const x0 = Math.min(extPopup.x - 4, menuX);
-      const x1 = Math.max(extPopup.x - 4 + EXT_POPUP_FRAME_W, menuX + 260);
+      const x1 = Math.max(extPopup.x - 4 + EXT_POPUP_FRAME_W, menuX + 280);
       shape = clampShape(x0, x1 - x0);
     } else if (extPopup) shape = clampShape(extPopup.x - 4, EXT_POPUP_FRAME_W);
-    else if (dropdownKind === "main") shape = clampShape(W - 316, 308);
-    else if (dropdownKind === "siteinfo") shape = clampShape(54, 360);
+    else if (dropdownKind === "main") shape = clampShape(W - 348, 340);
+    else if (dropdownKind === "siteinfo") shape = clampShape(siteInfoX, 360);
     else if (dropdownKind) shape = clampShape(W - 368, 360);
-    else if (!contextMenu.hidden) shape = clampShape(menuX, 260);
-    else if (suggestions.length > 0) shape = clampShape(54, W - 108);
+    else if (!contextMenu.hidden) shape = clampShape(menuX, 280);
+    else if (suggestions.length > 0)
+      shape = clampShape(suggestionRect.x, suggestionRect.width);
     else if (!findBar.hidden) shape = clampShape(0, 440);
     else if (!permissionBar.hidden || !consentBanner.hidden)
       shape = clampShape(10, W - 20);
@@ -636,11 +823,34 @@ function closeDropdown() {
   updateOverlay();
 }
 
+function clearPanelDom() {
+  // Destroy, don't just hide: a rendered settings/history/taskmanager
+  // panel is hundreds of DOM nodes + favicon bitmaps retained in the
+  // UI renderer for the whole session otherwise. Rebuilt on open.
+  panelBody.innerHTML = "";
+  panelActions.innerHTML = "";
+  panelTitle.textContent = "";
+}
+
 function closeOverlay() {
+  if (IS_INTERNAL) {
+    // This tab IS the page: dismiss transient layers only (notice
+    // menu, find bar, suggestions). The route panel/NTP stays on
+    // screen — closing the tab is the native strip's job. Callers
+    // that navigate (history/bookmark click, autofill, workspace
+    // switch) still run their invoke after this.
+    closeDropdown();
+    hideSuggestions();
+    closeMenu();
+    findBar.hidden = true;
+    updateOverlay(true);
+    return;
+  }
   closeExtPopup();
   panelKind = null;
   panel.hidden = true;
   panel.classList.remove("full", "internal");
+  clearPanelDom();
   closeDropdown();
   consentBanner.hidden = true;
   findBar.hidden = true;
@@ -663,6 +873,7 @@ function closeOverlay() {
 }
 
 function hideSuggestions() {
+  suggestionSeq++;
   suggestions = [];
   suggestionIndex = -1;
   suggestionsEl.hidden = true;
@@ -701,7 +912,7 @@ function showMenu(x: number, items: MenuItem[]) {
   contextMenu.hidden = false;
   contextMenu.style.maxHeight = `${Math.max(80, maxOverlayHeight() - 8)}px`;
   contextMenu.style.overflowY = "auto";
-  const width = 260;
+  const width = 280;
   menuX = Math.max(4, Math.min(x, window.innerWidth - width - 8));
   contextMenu.style.left = `${menuX}px`;
   // Actual rendered height (separators are shorter than items);
@@ -875,7 +1086,7 @@ function openGroupRename(group: TabGroup) {
 }
 
 function showNotice(text: string) {
-  showMenu(window.innerWidth / 2 - 130, [{ label: text, disabled: true }]);
+  showMenu(window.innerWidth / 2 - 140, [{ label: text, disabled: true }]);
 }
 
 // --- extension toolbar pinning + popups (Chunk C) ---
@@ -924,6 +1135,7 @@ function closeExtPopup(invokeRust = true) {
 }
 
 async function openExtPopup(ext: ExtensionInfo, anchorX: number) {
+  if (IS_INTERNAL) return;
   if (!ext.enabled) {
     showNotice(`${ext.name} is disabled — enable it first.`);
     return;
@@ -1044,6 +1256,7 @@ function renderPinnedExtensions() {
 }
 
 async function refreshToolbarExtensions() {
+  if (IS_INTERNAL) return;
   const report = await invoke<ExtensionsReport>("list_extensions").catch(
     () => null,
   );
@@ -1052,21 +1265,43 @@ async function refreshToolbarExtensions() {
   renderPinnedExtensions();
 }
 
-let tabsSignature = "";
+// Cheap FNV-1a hash for render signatures: building joined strings
+// of every tab/bookmark URL on every snapshot emit allocated KBs of
+// garbage per title/navigation tick. Hashing is O(n) with zero
+// allocation; collision risk only skips one chrome repaint.
+function sigHash(parts: (string | number | boolean | null | undefined)[]): number {
+  let h = 0x811c9dc5;
+  for (const part of parts) {
+    const str = String(part ?? "");
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    h ^= 0x7c;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+let tabsSignature = -1;
 function renderTabs() {
   if (!snap) return;
   // Perf: snapshots arrive on navigation/title/audio/download ticks;
   // rebuilding tab DOM (and refetching favicons) when nothing tab-
   // visible changed is wasted chrome-renderer work.
-  const signature =
-    snap.activeId + "|" +
-    snap.tabs.map((t) =>
-      [t.id, t.url, t.title, t.pinned, t.groupId, t.state, t.loading, t.audio, t.muted].join(":"),
-    ).join("|") + "|" +
-    snap.groups.map((g) => [g.id, g.name, g.color, g.collapsed].join(":")).join("|") + "|" +
-    (snap.split ? `${snap.split.leftId}-${snap.split.rightId}` : "");
+  const signature = sigHash([
+    snap.activeId,
+    ...snap.tabs.flatMap((t) => [
+      t.id, t.url, t.title, t.pinned, t.groupId, t.state, t.loading, t.audio, t.muted, t.crashed,
+    ]),
+    ...snap.groups.flatMap((g) => [g.id, g.name, g.color, g.collapsed]),
+    snap.split ? `${snap.split.leftId}-${snap.split.rightId}` : "",
+  ]);
   if (signature === tabsSignature) return;
   tabsSignature = signature;
+  // #new-tab lives inside #tabs as the last flex child; preserve the
+  // node (and its click listener) across tab DOM rebuilds.
+  const newTabBtn = tabsEl.querySelector("#new-tab");
   tabsEl.innerHTML = "";
   const groupsById = new Map(snap.groups.map((g) => [g.id, g]));
   let lastGroupId: number | null | undefined = undefined;
@@ -1102,12 +1337,13 @@ function renderTabs() {
       (tab.pinned ? " pinned" : "") +
       (tab.state === "cold" ? " cold" : "") +
       (tab.state === "suspended" ? " suspended" : "") +
+      (tab.crashed ? " crashed" : "") +
       (snap.split &&
       (tab.id === snap.split.leftId || tab.id === snap.split.rightId)
         ? " in-split"
         : "");
     if (group) el.style.boxShadow = `inset 0 -3px 0 ${group.color}`;
-    el.title = `${tab.title}\n${tab.url}${
+    el.title = `${tab.crashed ? "Crashed — reloading…\n" : ""}${tab.title}\n${tab.url}${
       tab.state === "cold"
         ? "\n(discarded — click to reload)"
         : tab.state === "suspended"
@@ -1130,6 +1366,9 @@ function renderTabs() {
       if (fav) {
         const img = document.createElement("img");
         img.className = "tab-favicon";
+        img.width = 16;
+        img.height = 16;
+        img.decoding = "async";
         img.src = fav;
         img.alt = "";
         img.onerror = () => {
@@ -1149,7 +1388,9 @@ function renderTabs() {
 
     const title = document.createElement("span");
     title.className = "tab-title";
-    title.textContent = tab.title || "New tab";
+    title.textContent = tab.crashed
+      ? "Crashed — reloading…"
+      : tab.title || "New tab";
     el.appendChild(title);
 
     if (tab.audio || tab.muted) {
@@ -1217,6 +1458,7 @@ function renderTabs() {
       el.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   }
+  if (newTabBtn) tabsEl.appendChild(newTabBtn);
 }
 
 type BarEntry =
@@ -1224,15 +1466,17 @@ type BarEntry =
   | { kind: "folder"; name: string; items: Bookmark[] };
 let barEntries: BarEntry[] = [];
 
-let bookmarksSignature = "";
+let bookmarksSignature = -1;
 function renderBookmarks() {
   if (!snap) return;
   // Perf: skip DOM rebuild + overflow layout (offsetWidth thrash)
   // when bookmarks/visibility/width are unchanged. Width is in the
   // signature so resize still reflows the overflow >> button.
-  const signature =
-    snap.bookmarksBarVisible + "|" + bookmarksBar.clientWidth + "|" +
-    snap.bookmarks.map((b) => `${b.id}:${b.url}:${b.title}:${b.folder}`).join("|");
+  const signature = sigHash([
+    snap.bookmarksBarVisible,
+    bookmarksBar.clientWidth,
+    ...snap.bookmarks.flatMap((b) => [b.id, b.url, b.title, b.folder]),
+  ]);
   if (signature === bookmarksSignature) return;
   bookmarksSignature = signature;
   // Visibility is computed in Rust (mode + has-bookmarks + active
@@ -1241,7 +1485,11 @@ function renderBookmarks() {
   bookmarksBar.hidden = !snap.bookmarksBarVisible;
   bookmarksBar.innerHTML = "";
   barEntries = [];
-  if (snap.bookmarks.length === 0) return;
+  overflowBookmarks = [];
+  // Bar hidden (websites in newtab mode / never): build NO bookmark
+  // DOM. Previously every bookmark (user has many) stayed in the UI
+  // renderer as a node + favicon bitmap even while invisible.
+  if (!snap.bookmarksBarVisible || snap.bookmarks.length === 0) return;
   // Top-level bookmarks inline; folders as one button each (Chrome).
   const folders = new Map<string, Bookmark[]>();
   for (const bm of snap.bookmarks) {
@@ -1263,10 +1511,15 @@ function renderBookmarks() {
     el.className = "bookmark-item";
     if (entry.kind === "folder") {
       el.title = `${entry.name} (${entry.items.length} bookmarks)`;
-      el.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>`;
+      el.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8z"/></svg>`;
       const label = document.createElement("span");
       label.textContent = entry.name;
       el.appendChild(label);
+      const chevron = document.createElement("span");
+      chevron.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>`;
+      chevron.style.display = "inline-flex";
+      chevron.style.flex = "none";
+      el.appendChild(chevron);
       el.addEventListener("click", () => {
         folderName = entry.name;
         folderBookmarks = entry.items;
@@ -1278,6 +1531,9 @@ function renderBookmarks() {
       const fav = faviconUrl(bm.url);
       if (fav) {
         const img = document.createElement("img");
+        img.width = 16;
+        img.height = 16;
+        img.decoding = "async";
         img.src = fav;
         img.alt = "";
         img.onerror = () => img.remove();
@@ -1319,15 +1575,15 @@ function layoutBookmarksBar() {
   overflowBookmarks = [];
   const barWidth = bookmarksBar.clientWidth;
   if (!barWidth) return;
-  const reserve = 34; // >> button
+  const reserve = 32; // >> button (28) + gap (4)
   let used = 16; // bar padding
   let cut = items.length;
   for (let i = 0; i < items.length; i++) {
-    const w = items[i].offsetWidth + 2;
+    const w = items[i].offsetWidth + 4;
     if (used + w > barWidth - reserve && i < items.length - 0) {
       // Only cut if something actually overflows the full width.
       let total = used;
-      for (let j = i; j < items.length; j++) total += items[j].offsetWidth + 2;
+      for (let j = i; j < items.length; j++) total += items[j].offsetWidth + 4;
       if (total > barWidth - 8) { cut = i; break; }
     }
     used += w;
@@ -1336,7 +1592,10 @@ function layoutBookmarksBar() {
   overflowBookmarks = barEntries
     .slice(cut)
     .flatMap((e) => (e.kind === "folder" ? e.items : [e.bm]));
-  for (let i = cut; i < items.length; i++) items[i].style.display = "none";
+  // Remove overflow nodes outright (data kept in overflowBookmarks
+  // for the >> dropdown); display:none would keep node + favicon
+  // bitmap alive in the UI renderer. Resize rebuilds via signature.
+  for (let i = cut; i < items.length; i++) items[i].remove();
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "bookmark-overflow";
@@ -1351,6 +1610,14 @@ let lastStarIcon = "";
 let lastSiteIcon = "";
 function render(next: Snapshot) {
   snap = next;
+  if (IS_INTERNAL) {
+    document.body.classList.remove("app-mode", "vertical");
+    currentAccent = snap.settings.accent ?? "neutral";
+    applyTheme(snap.settings.theme);
+    if (snap.settings.consentDone) consentBanner.hidden = true;
+    syncInternalRoute();
+    return;
+  }
   document.body.classList.toggle("app-mode", !!snap.appMode);
   document.body.classList.toggle(
     "vertical",
@@ -1474,7 +1741,7 @@ function render(next: Snapshot) {
 
 // --- new tab page (clean black & white, pure CSS/SVG, no images) ---
 
-let ntpSignature = "";
+let ntpSignature: number | string = "";
 // History aggregated per host (schema has no visit-count column, so
 // frequency is derived from history rows).
 let ntpHistory: { url: string; title: string; host: string; count: number }[] = [];
@@ -1504,7 +1771,18 @@ function loadNtpHistory() {
 function syncNtp() {
   if (!snap) return;
   const show = ntpShouldShow();
-  if (!show) ntpExpanded = false; // expansion resets on new NTP
+  if (!show) {
+    ntpExpanded = false; // expansion resets on new NTP
+    // Destroy NTP DOM + aggregated history while browsing: tiles,
+    // favicon bitmaps and the 500-entry history aggregate otherwise
+    // sit in the UI renderer all session. Rebuilt/reloaded on show
+    // (loadNtpHistory runs on the show transition below).
+    if (ntpWasShowing) {
+      ntpEl.innerHTML = "";
+      ntpSignature = "";
+      ntpHistory = [];
+    }
+  }
   if (show && !ntpWasShowing && ntpHistoryLoaded) loadNtpHistory();
   ntpWasShowing = show;
   const status = ntpEl.querySelector<HTMLElement>(".ntp-status");
@@ -1514,10 +1792,11 @@ function syncNtp() {
       ` · ${snap.blockedCount} trackers blocked` +
       ` · profile ${snap.profileName}`;
   }
-  const signature =
-    snap.bookmarks.map((b) => b.url).join("|") +
-    "#" + ntpHistory.map((h) => `${h.host}:${h.count}`).join("|") +
-    "#" + (ntpExpanded ? "expanded" : "collapsed");
+  const signature = sigHash([
+    ...snap.bookmarks.map((b) => b.url),
+    ...ntpHistory.flatMap((h) => [h.host, h.count]),
+    ntpExpanded ? "expanded" : "collapsed",
+  ]);
   if (show && signature !== ntpSignature) {
     ntpSignature = signature;
     renderNtp();
@@ -1560,7 +1839,7 @@ function renderNtp() {
     const fav = faviconUrl(t.url);
     const letter = escapeHtml((t.title || "V").charAt(0).toUpperCase());
     return `<button type="button" class="ntp-tile" data-url="${escapeHtml(t.url)}" title="${escapeHtml(t.url)}">
-      <span class="ntp-tile-icon">${fav ? `<img src="${escapeHtml(fav)}" alt="" onerror="this.replaceWith(document.createTextNode('${letter}'))" />` : letter}</span>
+      <span class="ntp-tile-icon">${fav ? `<img width="22" height="22" decoding="async" src="${escapeHtml(fav)}" alt="" onerror="this.replaceWith(document.createTextNode('${letter}'))" />` : letter}</span>
       <span class="ntp-tile-name">${escapeHtml(t.title)}</span>
       <span class="ntp-tile-tag">${t.tag}</span>
     </button>`;
@@ -1638,8 +1917,111 @@ function renderInternalPage(page: InternalPage) {
   else if (page === "benchmark") renderBenchmarkPanel();
   else if (page === "reading") void renderReadingPanel();
   else if (page === "sitesettings") void renderSiteSettingsPanel();
+  else if (page === "taskmanager") renderTaskManagerPanel();
   else renderBookmarksPanel();
   requestAnimationFrame(() => updateOverlay(true));
+}
+
+/// Open the hash route in this internal tab: internal pages and the
+/// former panels render into #panel at full viewport height, newtab
+/// renders the NTP. Reused on load, on hashchange (Rust reusing the
+/// webview for another internal page) and on the first snapshot.
+function openInternalRoute(route: InternalRoute) {
+  internalRoute = route;
+  // Routes that fetch their own data can render before the first
+  // snapshot; the rest guard on !snap and must re-render once it
+  // arrives (syncInternalRoute), or they would stay blank.
+  internalRouteRendered =
+    !!snap ||
+    route === "vault" ||
+    route === "tabsearch" ||
+    route === "addresses" ||
+    route === "taskmanager";
+  if (route !== "taskmanager") stopTaskManagerRefresh();
+  // Transient chrome layers never carry across routes.
+  dropdownKind = null;
+  dropdownEl.hidden = true;
+  dropdownEl.innerHTML = "";
+  dropdownHeight = 0;
+  contextMenu.hidden = true;
+  contextMenu.innerHTML = "";
+  menuHeight = 0;
+  suggestions = [];
+  suggestionIndex = -1;
+  suggestionsEl.hidden = true;
+  suggestionsEl.innerHTML = "";
+  findBar.hidden = true;
+  extPopup = null;
+  extPopupFrame.hidden = true;
+  if (route !== "newtab") consentBanner.hidden = true;
+  document.title = `${INTERNAL_ROUTE_TITLES[route]} — Vayuna`;
+
+  if (route === "newtab") {
+    panelKind = null;
+    renderedInternalPage = null;
+    panel.hidden = true;
+    panel.classList.remove("full", "internal");
+    clearPanelDom();
+    ntpEl.hidden = false;
+    syncNtp();
+    updateOverlay(true);
+    return;
+  }
+  // Destroy NTP DOM/history aggregate when leaving the NTP route.
+  ntpEl.hidden = true;
+  ntpEl.innerHTML = "";
+  ntpSignature = "";
+  ntpHistory = [];
+  ntpWasShowing = false;
+  panel.hidden = false;
+  panelBody.scrollTop = 0;
+  if ((INTERNAL_PAGES as string[]).includes(route)) {
+    panelKind = null;
+    renderedInternalPage = route as InternalPage;
+    renderInternalPage(route as InternalPage);
+  } else {
+    // Former overlay panel as a full-height page. Header stays
+    // visible (title + reader A-/A+ actions live there); the close
+    // button is hidden by CSS — this is a tab now.
+    renderedInternalPage = null;
+    panelKind = route as Exclude<PanelKind, null>;
+    panel.classList.add("full");
+    panel.classList.remove("internal");
+    if (route === "vault") void renderVaultPanel();
+    else if (route === "workspaces") {
+      internalWorkspacesSig = workspacesSig();
+      renderWorkspacesPanel();
+    }
+    else if (route === "tabsearch") renderTabSearchPanel();
+    else if (route === "reader") void renderReaderPanel();
+    else if (route === "addresses") void renderAddressesPanel();
+    else renderConsentPanel();
+    requestAnimationFrame(() => updateOverlay(true));
+  }
+  updateOverlay(true);
+}
+
+/// Snapshot-driven route sync for internal tabs: render once (when the
+/// snapshot first lands), then only live-update downloads and the NTP
+/// status/tiles. Everything else keeps scroll/focus/typed input.
+function syncInternalRoute(force = false) {
+  if (!IS_INTERNAL || !internalRoute) return;
+  if (
+    force ||
+    !internalRouteRendered ||
+    (internalRoute !== "newtab" && panel.hidden)
+  ) {
+    openInternalRoute(internalRoute);
+    return;
+  }
+  if (internalRoute === "downloads") renderDownloadsPanel();
+  else if (internalRoute === "newtab") syncNtp();
+  else if (
+    internalRoute === "workspaces" &&
+    workspacesSig() !== internalWorkspacesSig
+  ) {
+    openInternalRoute(internalRoute);
+  }
 }
 
 /// Keep the overlay in sync with the active tab's internal page.
@@ -1647,14 +2029,23 @@ function renderInternalPage(page: InternalPage) {
 /// that was covering it closes) so settings scroll/focus survive
 /// snapshot renders.
 function syncInternalPage(force = false) {
+  if (IS_INTERNAL) {
+    syncInternalRoute(force);
+    return;
+  }
   if (IS_SIDEPANEL) return;
   const page = activeInternalPage();
+  // Task manager sampling runs only while its page is the visible
+  // internal page: switching tabs / opening a panel stops the timer
+  // (zero background CPU — it is a perf feature, not a cost).
+  if (page !== "taskmanager" || panelKind) stopTaskManagerRefresh();
   if (panelKind) return; // explicit panel covers it; restored on close
   if (!page) {
     if (renderedInternalPage) {
       renderedInternalPage = null;
       panel.hidden = true;
       panel.classList.remove("full", "internal");
+      clearPanelDom();
     }
     return;
   }
@@ -1746,7 +2137,7 @@ function renderBookmarksPanel() {
       const row = document.createElement("div");
       row.className = "list-row";
       const fav = faviconUrl(bm.url);
-      row.innerHTML = `${fav ? `<img class="row-favicon" src="${escapeHtml(fav)}" alt="" onerror="this.remove()" />` : ""}
+      row.innerHTML = `${fav ? `<img class="row-favicon" width="16" height="16" decoding="async" src="${escapeHtml(fav)}" alt="" onerror="this.remove()" />` : ""}
         <div class="row-main">
           <div class="row-title">${escapeHtml(bm.title || bm.url)}</div>
           <div class="row-sub">${escapeHtml(bm.url)}</div>
@@ -1994,7 +2385,7 @@ async function renderReadingPanel() {
     const row = document.createElement("div");
     row.className = "list-row";
     const fav = faviconUrl(item.url);
-    row.innerHTML = `${fav ? `<img class="row-favicon" src="${escapeHtml(fav)}" alt="" onerror="this.remove()" />` : ""}
+    row.innerHTML = `${fav ? `<img class="row-favicon" width="16" height="16" decoding="async" src="${escapeHtml(fav)}" alt="" onerror="this.remove()" />` : ""}
       <div class="row-main">
         <div class="row-title">${escapeHtml(item.title || item.url)}${item.read ? ' <span class="mv-badge">Read</span>' : ""}</div>
         <div class="row-sub">${escapeHtml(item.url)} · ${escapeHtml(new Date(item.addedAt * 1000).toLocaleString())}</div>
@@ -2095,9 +2486,251 @@ function renderBenchmarkPanel() {
   });
 }
 
+// --- task manager (vayuna://taskmanager, Shift+Esc) ---
+
+interface TaskRow {
+  name: string;
+  kind: string;
+  group: string; // "tabs" | "browser" (Helium/Chrome grouping)
+  pid: number;
+  cpuPercent: number | null;
+  memoryBytes: number;
+  privateBytes: number;
+  tabId: number | null;
+  tabTitle: string | null;
+  tabUrl: string | null;
+  canEnd: boolean;
+}
+
+interface TaskManagerData {
+  rows: TaskRow[];
+  totalCpuPercent: number | null;
+  totalMemoryBytes: number;
+  totalPrivateBytes: number;
+  processCount: number;
+  source: string;
+  note: string | null;
+}
+
+type TaskSortKey = "name" | "memoryBytes" | "privateBytes" | "cpuPercent" | "pid";
+let taskSortKey: TaskSortKey = "memoryBytes";
+let taskSortDesc = true;
+let taskManagerTimer: number | null = null;
+let taskManagerInFlight = false;
+type TaskGroup = "tabs" | "browser" | "all";
+// Helium defaults to Tabs & extensions; totals line always shows
+// the full-browser total so the grouped view never understates RAM.
+let taskGroup: TaskGroup = "tabs";
+let taskManagerLast: TaskManagerData | null = null;
+
+function stopTaskManagerRefresh() {
+  if (taskManagerTimer !== null) {
+    window.clearInterval(taskManagerTimer);
+    taskManagerTimer = null;
+  }
+}
+
+function fmtCpu(v: number | null): string {
+  return v === null ? "—" : `${v.toFixed(1)}%`;
+}
+
+function renderTaskManagerPanel() {
+  panelTitle.textContent = "Task manager";
+  panelActions.innerHTML = "";
+  panelBody.innerHTML = `
+    <div class="internal-list tm-wrap">
+      <div class="set-card">
+        <h2 class="set-sec-title">Task manager</h2>
+        <div class="hint" style="margin-bottom:12px">
+          Every process Vayuna owns, live. Memory is private working
+          set (resident RAM, same metric as Windows Task Manager);
+          Private is committed private bytes including paged-out
+          memory, so it reads higher. CPU is % of total machine (all
+          cores). Updates every second while this page is open —
+          sampling stops when you switch away.
+        </div>
+        <div class="tm-groups" role="tablist">
+          <button class="tm-group-btn" data-group="tabs" role="tab">Tabs &amp; extensions</button>
+          <button class="tm-group-btn" data-group="browser" role="tab">Browser</button>
+          <button class="tm-group-btn" data-group="all" role="tab">All tasks</button>
+        </div>
+        <div class="tm-totals" id="tm-totals">Sampling…</div>
+        <table class="tm-table">
+          <thead><tr>
+            <th data-sort="name" class="tm-task">Task</th>
+            <th data-sort="memoryBytes" class="tm-num">Memory</th>
+            <th data-sort="privateBytes" class="tm-num">Private</th>
+            <th data-sort="cpuPercent" class="tm-num">CPU</th>
+            <th data-sort="pid" class="tm-num">PID</th>
+            <th class="tm-act"></th>
+          </tr></thead>
+          <tbody id="tm-rows"></tbody>
+        </table>
+        <div class="hint tm-note" id="tm-note"></div>
+      </div>
+    </div>`;
+
+  const paint = (data: TaskManagerData) => {
+    const totals = panelBody.querySelector<HTMLElement>("#tm-totals");
+    const tbody = panelBody.querySelector<HTMLElement>("#tm-rows");
+    const note = panelBody.querySelector<HTMLElement>("#tm-note");
+    if (!totals || !tbody || !note) return;
+    panelBody
+      .querySelectorAll<HTMLButtonElement>(".tm-group-btn")
+      .forEach((btn) => {
+        const active = btn.dataset.group === taskGroup;
+        btn.classList.toggle("tm-group-active", active);
+        btn.setAttribute("aria-selected", String(active));
+      });
+    const visible =
+      taskGroup === "all"
+        ? data.rows
+        : data.rows.filter((r) => r.group === taskGroup);
+    const groupMemory = visible.reduce((sum, r) => sum + r.memoryBytes, 0);
+    const groupCpuValues = visible
+      .map((r) => r.cpuPercent)
+      .filter((v): v is number => v !== null);
+    const groupCpu = groupCpuValues.length
+      ? groupCpuValues.reduce((a, b) => a + b, 0)
+      : null;
+    const groupLabel =
+      taskGroup === "tabs"
+        ? "Tabs & extensions"
+        : taskGroup === "browser"
+          ? "Browser"
+          : "All tasks";
+    totals.innerHTML =
+      (taskGroup === "all"
+        ? ""
+        : `<strong>${groupLabel}: ${visible.length} processes</strong>` +
+          ` · <strong>${fmtBytes(groupMemory)}</strong> memory` +
+          ` · <strong>${fmtCpu(groupCpu)}</strong> CPU<br>`) +
+      `<strong>All Vayuna: ${data.processCount} processes</strong>` +
+      ` · <strong>${fmtBytes(data.totalMemoryBytes)}</strong> memory` +
+      ` · ${fmtBytes(data.totalPrivateBytes)} private` +
+      ` · <strong>${fmtCpu(data.totalCpuPercent)}</strong> total CPU` +
+      ` <span class="tm-source">(${escapeHtml(data.source)})</span>`;
+    const rows = [...visible].sort((a, b) => {
+      const av = a[taskSortKey];
+      const bv = b[taskSortKey];
+      const cmp =
+        typeof av === "string" && typeof bv === "string"
+          ? av.localeCompare(bv)
+          : (typeof av === "number" ? av : -1) -
+            (typeof bv === "number" ? bv : -1);
+      return taskSortDesc ? -cmp : cmp;
+    });
+    tbody.innerHTML = rows.length
+      ? rows
+          .map((r) => {
+            const sub = r.tabUrl
+              ? `<div class="tm-sub">${escapeHtml(r.tabUrl)}</div>`
+              : "";
+            const end = r.canEnd && r.tabId !== null
+              ? `<button class="row-btn tm-end" data-tab="${r.tabId}" title="Close this tab (restorable with Ctrl+Shift+T)">End process</button>`
+              : "";
+            return `<tr>
+              <td class="tm-task"><span class="tm-kind tm-kind-${escapeHtml(r.kind)}"></span>${escapeHtml(r.name)}${sub}</td>
+              <td class="tm-num">${fmtBytes(r.memoryBytes)}</td>
+              <td class="tm-num">${fmtBytes(r.privateBytes)}</td>
+              <td class="tm-num">${fmtCpu(r.cpuPercent)}</td>
+              <td class="tm-num tm-pid">${r.pid}</td>
+              <td class="tm-act">${end}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td class="tm-empty" colspan="6">No processes in this group.</td></tr>`;
+    tbody.querySelectorAll<HTMLButtonElement>(".tm-end").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await invoke("task_manager_end", { tabId: Number(btn.dataset.tab) });
+        } catch (e) {
+          showNotice(String(e));
+        }
+        void refresh();
+      });
+    });
+    note.textContent =
+      (data.note ? `${data.note} ` : "") +
+      "Tabs & extensions matches Helium/Chrome's first view; " +
+      "Browser holds the shell, WebView2 browser/GPU/" +
+      "utility and idle renderers. All Vayuna totals above always " +
+      "cover every process. WebView2 child processes appear as " +
+      "msedgewebview2.exe in Windows Task Manager's Details tab. " +
+      "End process closes the tab (Ctrl+Shift+T restores it); " +
+      "browser/GPU/utility processes can't be ended individually.";
+    panelBody.querySelectorAll<HTMLElement>(".tm-table th[data-sort]").forEach((th) => {
+      const key = th.dataset.sort as TaskSortKey;
+      th.classList.toggle("tm-sorted", key === taskSortKey);
+      th.dataset.dir = key === taskSortKey ? (taskSortDesc ? "▼" : "▲") : "";
+    });
+  };
+
+  const refresh = async () => {
+    if (taskManagerInFlight) return;
+    if (effectivePanelKind() !== "taskmanager") {
+      stopTaskManagerRefresh();
+      return;
+    }
+    taskManagerInFlight = true;
+    try {
+      // Bounded wait: a wedged sample must not freeze the page on
+      // "Sampling…" forever. Rust also guards in-flight and
+      // returns its cached sample, so the next tick recovers.
+      const data = await Promise.race([
+        invoke<TaskManagerData>("task_manager_data"),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(
+            () => reject(new Error("sampling timed out")),
+            5000,
+          ),
+        ),
+      ]);
+      if (effectivePanelKind() !== "taskmanager") return;
+      taskManagerLast = data;
+      paint(data);
+    } catch (e) {
+      const totals = panelBody.querySelector<HTMLElement>("#tm-totals");
+      if (totals) totals.textContent = `Task manager unavailable: ${String(e)}`;
+    } finally {
+      taskManagerInFlight = false;
+    }
+  };
+
+  panelBody
+    .querySelectorAll<HTMLButtonElement>(".tm-group-btn")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        taskGroup = btn.dataset.group as TaskGroup;
+        // Instant regroup from the last sample; next 1s tick refreshes.
+        if (taskManagerLast) paint(taskManagerLast);
+        else void refresh();
+      });
+    });
+  panelBody.querySelectorAll<HTMLElement>(".tm-table th[data-sort]").forEach((th) => {
+    th.addEventListener("click", () => {
+      const key = th.dataset.sort as TaskSortKey;
+      if (taskSortKey === key) taskSortDesc = !taskSortDesc;
+      else {
+        taskSortKey = key;
+        taskSortDesc = key !== "name";
+      }
+      if (taskManagerLast) paint(taskManagerLast);
+      else void refresh();
+    });
+  });
+
+  void refresh();
+  stopTaskManagerRefresh();
+  taskManagerTimer = window.setInterval(() => void refresh(), 1000);
+}
+
 // --- minified toolbar dropdowns (Chrome-style) ---
 
 function toggleDropdown(kind: Exclude<DropdownKind, null>) {
+  // Internal tab: toolbar dropdowns belong to the native strip.
+  if (IS_INTERNAL) return;
   if (dropdownKind === kind) {
     closeDropdown();
     return;
@@ -2111,6 +2744,12 @@ function toggleDropdown(kind: Exclude<DropdownKind, null>) {
   dropdownEl.style.maxHeight = `${Math.max(80, maxOverlayHeight() - 8)}px`;
   dropdownEl.classList.toggle("main-menu", kind === "main");
   dropdownEl.classList.toggle("site-info", kind === "siteinfo");
+  if (kind === "siteinfo") {
+    siteInfoX = Math.max(8, Math.round($("#omnibox-wrap").getBoundingClientRect().left));
+    dropdownEl.style.left = `${siteInfoX}px`;
+  } else {
+    dropdownEl.style.left = "";
+  }
   if (kind === "downloads") renderDownloadsDropdown();
   else if (kind === "bookmarks") renderBookmarksDropdown();
   else if (kind === "overflow") renderOverflowDropdown();
@@ -2341,6 +2980,7 @@ const MI = {
   save: "M17 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7l-4-4zm-5 16a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm3-10H5V5h10z",
   full: "M7 14H5v5h5v-2H7zm-2-4h2V7h3V5H5zm12 7h-3v2h5v-5h-2zM14 5v2h3v3h2V5z",
   home: "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z",
+  chart: "M5 9.2h3V19H5V9.2zM10.6 5h2.8v14h-2.8V5zm5.6 8H19v6h-2.8v-6z",
 };
 
 function mainMenuItems(): MainMenuItem[] {
@@ -2357,6 +2997,7 @@ function mainMenuItems(): MainMenuItem[] {
     { label: "Add to reading list", icon: MI.bookmark, action: () => void invoke<boolean>("reading_add_current").then((ok) => showNotice(ok ? "Added to reading list." : "Open a web page first.")) },
     { label: "Extensions", icon: MI.puzzle, action: () => openInternalTab("extensions") },
     { label: "Site settings", icon: MI.gear, action: () => openInternalTab("sitesettings") },
+    { label: "Task manager", icon: MI.chart, shortcut: "Shift+Esc", action: () => openInternalTab("taskmanager") },
     { label: "", icon: "", separator: true },
     { label: "Reader mode", icon: MI.reader, shortcut: "Ctrl+Shift+R", action: () => openPanel("reader") },
     { label: "Translate page", icon: MI.translate, action: () => void invoke("translate_active").catch((e) => showNotice(String(e))) },
@@ -2507,6 +3148,16 @@ function downloadProgressHtml(dl: Download): string {
 // --- panels ---
 
 function openPanel(kind: Exclude<PanelKind, null>) {
+  if (IS_INTERNAL) {
+    // Panels are internal-page tabs in native mode: opening one from
+    // inside another internal page opens a new tab (vayuna://vault
+    // etc.), it does not replace this page or overlay it.
+    closeDropdown();
+    closeMenu();
+    hideSuggestions();
+    void invoke("new_tab", { url: `vayuna://${kind}` });
+    return;
+  }
   // Settings/downloads/history/extensions/bookmarks are internal tabs
   // now (vayuna://settings etc.), not overlay panels.
   if ((INTERNAL_PAGES as string[]).includes(kind)) {
@@ -2638,6 +3289,11 @@ async function renderExtensionCatalog(
       remove.textContent = "Remove";
       remove.addEventListener("click", async () => {
         await invoke("remove_extension", { id: installed.id });
+        if (snap && installed.name.toLowerCase().includes("ublock origin lite")) {
+          render(await invoke<Snapshot>("set_settings", {
+            settings: { ...snap.settings, uboOfferDismissed: true },
+          }));
+        }
         void refresh();
         void renderExtensionCatalog(refresh, result);
       });
@@ -2672,6 +3328,7 @@ async function renderExtensionsPanel() {
   panelTitle.textContent = "Extensions";
   panelActions.innerHTML = "";
   panelBody.innerHTML = `
+    <div id="ext-ubo-offer"></div>
     <div class="ext-install">
       <input id="ext-path" type="text" spellcheck="false"
         placeholder="Path to unpacked extension folder, .crx, or .zip" />
@@ -2680,9 +3337,12 @@ async function renderExtensionsPanel() {
     <p class="hint ext-hint">WebView2 supports a Microsoft-controlled
     <strong>MV3 subset</strong>: many MV3 extensions work, MV2 extensions
     (full uBlock Origin etc.) generally will not load. Pin an extension
-    to the toolbar to open its popup; no Chrome Web Store install yet.
-    Extensions do not run in incognito windows. Installs take effect via
-    profile sync; a page reload may be needed.</p>
+    to the toolbar to open its popup. Extensions do not run in incognito
+    windows. Installs take effect via profile sync; a page reload may be
+    needed. <strong>Nothing installs itself:</strong> every extension here
+    was installed by you (catalog, file/URL, or import below — import only
+    runs when you click Scan/Install), and removing or disabling one
+    sticks across restarts, rebuilds and reinstalls.</p>
     <div id="ext-result"></div>
     <h3 class="settings-h">Import from another browser</h3>
     <p class="hint ext-hint">Copy extensions from Thorium (or Chrome / Edge / Brave)
@@ -2701,10 +3361,14 @@ async function renderExtensionsPanel() {
     <div id="ext-import-list"></div>
     <div id="ext-list"></div>
     <h3 class="settings-h">Discover — extensions that work in Vayuna</h3>
-    <p class="hint ext-hint">Chrome Web Store direct install is not possible:
-    Google blocks installs from non-Chrome browsers. These MV3 extensions
-    publish official builds you can install here in one click (download page)
-    or by pasting a direct .zip/.crx URL below.</p>
+    <p class="hint ext-hint">Brave installs straight from the Chrome Web
+    Store because it is a Chromium fork with Chromium's extension system.
+    Vayuna runs on WebView2, and Google blocks Web Store installs from
+    non-Chrome browsers, so that path does not exist here. Closest honest
+    equivalent: this curated catalog of MV3 extensions with official
+    builds (one click to the official releases page, or paste a direct
+    .zip/.crx URL below), install from file, and manual import from
+    Thorium/Chrome/Edge/Brave above.</p>
     <div class="ext-install">
       <input id="ext-url" type="text" spellcheck="false"
         placeholder="Direct .zip / .crx download URL" />
@@ -2819,6 +3483,47 @@ async function renderExtensionsPanel() {
   async function refreshExtensionsList() {
     const report = await invoke<ExtensionsReport>("list_extensions");
     if (effectivePanelKind() !== "extensions") return;
+    // First-run offer: uBlock Origin Lite is the only recommended
+    // preinstall. It is not bundled and Vayuna makes no requests of
+    // its own, so a fresh profile gets this one-click offer instead
+    // of a silent download. Dismissing (or removing uBO Lite) sets
+    // uboOfferDismissed and it never comes back.
+    const offer = document.querySelector<HTMLElement>("#ext-ubo-offer");
+    if (offer) {
+      const hasUbo = report.extensions.some((e) =>
+        e.name.toLowerCase().includes("ublock origin lite"),
+      );
+      if (!hasUbo && snap && !snap.settings.uboOfferDismissed) {
+        offer.innerHTML = `<div class="list-row ext-row ubo-offer">
+          <div class="row-main">
+            <div class="row-title">Recommended: uBlock Origin Lite</div>
+            <div class="row-sub">The only extension Vayuna suggests by
+            default — MV3 ad/tracker blocking on top of Vayuna's built-in
+            blocker. Everything else is manual. Full uBlock Origin is
+            MV2 and does not run in WebView2; Lite is the edition that
+            does.</div>
+          </div>
+          <button class="primary-btn" id="ubo-get">Get uBlock Origin Lite</button>
+          <button class="row-btn" id="ubo-dismiss">No thanks</button>
+        </div>`;
+        offer.querySelector("#ubo-get")!.addEventListener("click", async () => {
+          await invoke("new_tab", {
+            url: "https://github.com/uBlockOrigin/uBOL-home/releases",
+          });
+          result.textContent =
+            "Opened the official uBlock Origin Lite releases — download the latest .zip, then install it with the path box above (or paste its direct URL below).";
+        });
+        offer.querySelector("#ubo-dismiss")!.addEventListener("click", async () => {
+          if (!snap) return;
+          render(await invoke<Snapshot>("set_settings", {
+            settings: { ...snap.settings, uboOfferDismissed: true },
+          }));
+          void refreshExtensionsList();
+        });
+      } else {
+        offer.innerHTML = "";
+      }
+    }
     const list = $("#ext-list");
     list.innerHTML = "";
     if (report.extensions.length === 0) {
@@ -2865,6 +3570,11 @@ async function renderExtensionsPanel() {
       remove.textContent = "Remove";
       remove.addEventListener("click", async () => {
         await invoke("remove_extension", { id: ext.id });
+        if (snap && ext.name.toLowerCase().includes("ublock origin lite")) {
+          render(await invoke<Snapshot>("set_settings", {
+            settings: { ...snap.settings, uboOfferDismissed: true },
+          }));
+        }
         void refreshExtensionsList();
       });
       row.appendChild(remove);
@@ -3142,6 +3852,8 @@ function renderSettingsPanel() {
           <select id="set-bookmarks-mode">${BOOKMARKS_BAR_MODES.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}</select></div>
         <div class="set-row"><div class="set-text"><label for="set-default-zoom">Page zoom default</label><div class="hint">Default zoom for pages (80%–125%), like a font-size setting — WebView2 exposes no default font size, so this is honestly zoom. Per-site zoom (Ctrl +/−) overrides it; Ctrl+0 returns to this default.</div></div>
           <select id="set-default-zoom"><option value="very-small">Very small (80%)</option><option value="small">Small (90%)</option><option value="medium">Medium (100%)</option><option value="large">Large (110%)</option><option value="very-large">Very large (125%)</option></select></div>
+        <div class="set-row"><div class="set-text"><label for="set-native-chrome">Native chrome (low RAM)</label><div class="hint">Tab strip, toolbar and menus drawn natively in Rust — no ~60 MB UI renderer. On by default; turn off only if something looks wrong. Applies after restart. VAYUNA_NATIVE_CHROME=0/1 overrides. Vertical tabs currently use the web chrome.</div></div>
+          <input id="set-native-chrome" type="checkbox" class="set-switch" /></div>
         <div class="set-row"><div class="set-text"><label for="set-vertical">Vertical tabs</label><div class="hint">Tab strip becomes a left column; content shifts right. Horizontal stays default.</div></div>
           <input id="set-vertical" type="checkbox" class="set-switch" /></div>
         <div class="set-row"><div class="set-text"><label for="set-sidepanel">Side panel</label><div class="hint">Bookmarks / history / downloads / reader in a right column (Ctrl+Shift+S).</div></div>
@@ -3184,10 +3896,10 @@ function renderSettingsPanel() {
       <section class="set-card" id="set-sec-tabs">
         <h2 class="set-sec-title">Tabs &amp; memory</h2>
         <div class="set-row"><div class="set-text"><label for="set-suspend">Suspend idle tabs after</label><div class="hint">Freezes JS/timers/media; resumes instantly on click. Audio and downloads are exempt.</div></div>
-          <select id="set-suspend"><option value="0">Never</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option></select></div>
+          <select id="set-suspend"><option value="0">Never</option><option value="1">1 minute</option><option value="2">2 minutes</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option></select></div>
         <div class="set-row"><div class="set-text"><label for="set-discard">Discard idle tabs after</label><div class="hint">Closes the webview entirely (~0 RAM); page reloads with scroll restored on click. Pinned tabs are exempt.</div></div>
-          <select id="set-discard"><option value="0">Never</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></div>
-        <div class="set-row"><div class="set-text"><label for="set-maxloaded">Max loaded tabs</label><div class="hint">Least-recently-used tabs beyond this are discarded. 8 suits 16 GB RAM.</div></div>
+          <select id="set-discard"><option value="0">Never</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></div>
+        <div class="set-row"><div class="set-text"><label for="set-maxloaded">Max loaded tabs</label><div class="hint">Least-recently-used tabs beyond this are discarded. Default 5 keeps renderer count (and RAM) down; raise it if you keep many tabs live.</div></div>
           <input id="set-maxloaded" type="number" min="1" max="64" /></div>
         <div class="set-row"><div class="set-text"><label for="set-mru">MRU Ctrl+Tab</label><div class="hint">Ctrl+Tab jumps to the most recently used tab instead of the next in strip order.</div></div>
           <input id="set-mru" type="checkbox" class="set-switch" /></div>
@@ -3205,8 +3917,8 @@ function renderSettingsPanel() {
         </div>
         <div class="hint" id="set-download-dir-result"></div>
         <div class="set-row"><div class="set-text"><label>Ask where to save each file</label>
-          <div class="hint">Saved as a preference. WebView2 has no save-as dialog hook bundled, so files still go to the download folder until a dialog plugin is added — the toggle is kept so the setting is ready.</div></div>
-          <label class="switch"><input type="checkbox" id="set-ask-download" /><span></span></label></div>
+          <div class="hint">Show the Windows save dialog for every download, seeded with the download folder. Cancelling the dialog cancels the download.</div></div>
+          <input type="checkbox" id="set-ask-download" class="set-switch" /></div>
       </section>
       <section class="set-card" id="set-sec-extensions">
         <h2 class="set-sec-title">Extensions &amp; import</h2>
@@ -3221,10 +3933,14 @@ function renderSettingsPanel() {
       <section class="set-card" id="set-sec-performance">
         <h2 class="set-sec-title">Performance</h2>
         <div class="set-row"><div class="set-text"><label for="set-gpu-preset">GPU preset</label>
-          <div class="hint"><strong>Balanced</strong> — GPU rasterization + zero-copy (default).
-          <strong>Fast (stable)</strong> — ANGLE D3D11, canvas OOP rasterization, ignore GPU blocklist,
-          native GPU memory buffers, raster MSAA off. Follows your display refresh rate like Thorium
+          <div class="hint"><strong>Fast (stable)</strong> — default for new profiles. ANGLE D3D11,
+          canvas OOP rasterization, ignore GPU blocklist, native GPU memory buffers, raster MSAA off,
+          4 raster threads, unused Edge services (Translate/MediaRouter/OptimizationHints) off for
+          lower CPU on heavy WebGL/3D. All non-Safe presets disable the spare
+          renderer and back/forward cache (idle RAM; back/forward reloads).
+          Follows your display refresh rate like Thorium
           (vsync stays on — no tearing, no wasted GPU).
+          <strong>Balanced</strong> — GPU rasterization + zero-copy only.
           <strong>Experimental GPU</strong> — ANGLE D3D11On12 + Skia Graphite, native GPU memory buffers,
           no software rasterizer, raster MSAA off, 4 raster threads, driver-bug workarounds off.
           <strong>Experimental Vulkan</strong> — ANGLE Vulkan + Vulkan compositor path.
@@ -3238,6 +3954,29 @@ function renderSettingsPanel() {
             <option value="experimental-vulkan">Experimental Vulkan</option>
             <option value="safe">Safe</option>
           </select></div>
+        <div class="set-row"><div class="set-text"><label for="set-memory-level">Memory saver level</label>
+          <div class="hint"><strong>Aggressive</strong> (default, recommended for low RAM) — caps renderer
+          processes at 6, shares one renderer per site, and caps disk/media cache at 256/64 MB
+          (more re-downloads on revisits), on top of spare renderer and back/forward
+          cache off, background sync/default-apps off, tabs suspend after 2 min and discard after
+          15 min, max 5 loaded tabs (Tabs &amp; memory). Noticeably fewer processes/RAM with many tabs
+          or extensions; tradeoff: one renderer crash or jank can affect several tabs and isolation
+          is weaker. The active tab always stays at normal memory priority.
+          <strong>Balanced</strong> — same tab suspend/discard, but one renderer per site-instance
+          (stronger isolation, more processes/RAM). Applies after restart.
+          The Rust shell itself is only a few MB; almost all RAM is Chromium/WebView2 processes
+          (browser, GPU, one renderer per site/extension) — see Shift+Esc task manager.
+          For a leaner GPU process, A/B the Balanced GPU preset against Fast on heavy 3D sites.</div></div>
+          <select id="set-memory-level">
+            <option value="aggressive">Aggressive (default)</option>
+            <option value="balanced">Balanced</option>
+          </select></div>
+        <div class="set-row"><div class="set-text"><label for="set-reduce-isolation">Reduce site isolation (unsafe)</label>
+          <div class="hint"><strong>Warning:</strong> disables Chromium site isolation, the biggest
+          renderer-count lever — and a real security downgrade: sites sharing a renderer lose
+          Spectre-class cross-site protections. Off by default, never enabled silently.
+          Only for low-RAM machines where you accept the risk. Applies after restart.</div></div>
+          <input id="set-reduce-isolation" type="checkbox" class="set-switch" /></div>
         <div class="set-row"><div class="set-text"><label for="set-gpu-extra">Custom extra GPU args</label>
           <div class="hint">Appended to the selected preset after restart (ignored in Safe mode / env override).
           Single-token switches only; quotes and security switches are stripped, feature lists are merged,
@@ -3295,6 +4034,7 @@ function renderSettingsPanel() {
   const consentFilter = $<HTMLInputElement>("#set-consent-filter");
   const consentCrash = $<HTMLInputElement>("#set-consent-crash");
   const vertical = $<HTMLInputElement>("#set-vertical");
+  const nativeChrome = $<HTMLInputElement>("#set-native-chrome");
   const sidePanel = $<HTMLInputElement>("#set-sidepanel");
   const splitRatio = $<HTMLInputElement>("#set-splitratio");
   const vaultLock = $<HTMLSelectElement>("#set-vault-lock");
@@ -3323,6 +4063,7 @@ function renderSettingsPanel() {
   consentFilter.checked = s.consentFilterUpdates;
   consentCrash.checked = s.consentCrashReports;
   vertical.checked = s.verticalTabs;
+  nativeChrome.checked = s.nativeChrome !== false;
   sidePanel.checked = s.sidePanelOpen;
   splitRatio.value = String(Math.round(s.splitRatio * 100));
   vaultLock.value = String(s.vaultAutolockMins);
@@ -3333,13 +4074,33 @@ function renderSettingsPanel() {
   homeBtn.checked = !!s.showHomeButton;
   clearExit.checked = !!s.clearOnExit;
   const gpuPreset = $<HTMLSelectElement>("#set-gpu-preset");
-  gpuPreset.value = s.gpuPreset ?? "balanced";
+  gpuPreset.value = s.gpuPreset ?? "maxfps";
   gpuPreset.addEventListener("change", async () => {
     if (!snap) return;
     render(await invoke<Snapshot>("set_settings", {
       settings: { ...snap.settings, gpuPreset: gpuPreset.value },
     }));
     showNotice("GPU preset saved — restart Vayuna to apply.");
+  });
+  const memoryLevel = $<HTMLSelectElement>("#set-memory-level");
+  memoryLevel.value = s.memorySaverLevel ?? "aggressive";
+  memoryLevel.addEventListener("change", async () => {
+    if (!snap) return;
+    render(await invoke<Snapshot>("set_settings", {
+      settings: { ...snap.settings, memorySaverLevel: memoryLevel.value },
+    }));
+    showNotice("Memory saver level saved — restart Vayuna to apply.");
+  });
+  const reduceIsolation = $<HTMLInputElement>("#set-reduce-isolation");
+  reduceIsolation.checked = !!s.reduceSiteIsolation;
+  reduceIsolation.addEventListener("change", async () => {
+    if (!snap) return;
+    render(await invoke<Snapshot>("set_settings", {
+      settings: { ...snap.settings, reduceSiteIsolation: reduceIsolation.checked },
+    }));
+    showNotice(reduceIsolation.checked
+      ? "Site isolation will be reduced after restart — security downgrade, see warning."
+      : "Site isolation restored after restart.");
   });
   const gpuExtra = $<HTMLInputElement>("#set-gpu-extra");
   gpuExtra.value = s.gpuExtraArgs ?? "";
@@ -3369,7 +4130,7 @@ function renderSettingsPanel() {
       searchEngine: engine.value,
       suspendMins: Number(suspend.value),
       discardMins: Number(discard.value),
-      maxLoadedTabs: Math.max(1, Number(maxLoaded.value) || 8),
+      maxLoadedTabs: Math.max(1, Number(maxLoaded.value) || 5),
       bookmarksBarMode: bookmarksMode.value,
       theme: themeSel.value,
       defaultZoom: defaultZoomSel.value,
@@ -3385,6 +4146,7 @@ function renderSettingsPanel() {
       consentFilterUpdates: consentFilter.checked,
       consentCrashReports: consentCrash.checked,
       verticalTabs: vertical.checked,
+      nativeChrome: nativeChrome.checked,
       sidePanelOpen: sidePanel.checked,
       splitRatio: Number(splitRatio.value) / 100,
       vaultAutolockMins: Number(vaultLock.value),
@@ -3401,7 +4163,7 @@ function renderSettingsPanel() {
     engine, suspend, discard, maxLoaded, bookmarksMode, themeSel,
     defaultZoomSel, dohMode, dohProvider, dohCustom, block3p,
     suggestionsToggle, adblock,
-    httpsFirst, mru, translate, consentFilter, consentCrash,
+    httpsFirst, mru, translate, consentFilter, consentCrash, nativeChrome,
     vertical, sidePanel, splitRatio, vaultLock, readerFont,
     customSearch, startup, homepage, homeBtn, clearExit,
   ]) {
@@ -3481,7 +4243,7 @@ async function checkDrmStatus() {
     probe("com.microsoft.playready"),
   ]);
   const w = document.querySelector<HTMLElement>("#drm-widevine");
-  if (w) w.textContent = widevine === "available" ? "available (L3)" : widevine;
+  if (w) w.textContent = widevine === "available" ? "available (software DRM, L3-class)" : widevine;
   const pr = document.querySelector<HTMLElement>("#drm-playready");
   if (pr) pr.textContent = playready;
 }
@@ -3985,55 +4747,129 @@ function wireSyncProviders() {
 
 // --- omnibox + suggestions ---
 
+const SUGGESTION_ICONS: Record<string, string> = {
+  bookmark:
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>',
+  history:
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M13 3a9 9 0 0 0-9 9H1l4 4 4-4H6a7 7 0 1 1 7 7 7 7 0 0 1-7-7H4a9 9 0 1 0 9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z"/></svg>',
+  search:
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M15.5 14h-.79l-.28-.27a6.5 6.5 0 1 0-.7.7l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z"/></svg>',
+};
+
 function renderSuggestions() {
+  if (IS_INTERNAL) {
+    suggestions = [];
+    suggestionsEl.hidden = true;
+    suggestionsEl.innerHTML = "";
+    return;
+  }
   suggestionsEl.innerHTML = "";
   if (suggestions.length === 0) {
-    hideSuggestions();
+    suggestionsEl.hidden = true;
+    updateOverlay();
     return;
   }
   suggestionsEl.hidden = false;
-  suggestions.forEach((s, i) => {
+  suggestions.slice(0, 8).forEach((sug, i) => {
     const el = document.createElement("div");
     el.className = "suggestion" + (i === suggestionIndex ? " selected" : "");
-    el.innerHTML = `<span class="kind">${escapeHtml(s.kind)}</span>
-      <span class="s-title">${escapeHtml(s.title || s.url)}</span>
-      <span class="s-url">${escapeHtml(s.url)}</span>`;
+    const fav = faviconUrl(sug.url);
+    el.innerHTML = `<span class="s-icon">${SUGGESTION_ICONS[sug.kind] ?? SUGGESTION_ICONS.search}${
+      fav
+        ? `<img class="s-favicon" width="16" height="16" decoding="async" src="${escapeHtml(fav)}" alt="" onerror="this.remove()" />`
+        : ""
+    }</span>
+      <span class="s-title">${escapeHtml(sug.title || sug.url)}</span>
+      <span class="s-url">${escapeHtml(sug.url)}</span>`;
     el.addEventListener("mousedown", (e) => {
       e.preventDefault();
       hideSuggestions();
-      void invoke("navigate", { input: s.url });
+      void invoke("navigate", { input: sug.url });
       omnibox.blur();
     });
+    el.addEventListener("mouseenter", () => setSuggestionIndex(i, false));
     suggestionsEl.appendChild(el);
   });
+  // Position + reveal in the same frame the rows paint: no laggy
+  // slide/fade, no resize flicker.
   updateOverlay();
 }
 
+/// Arrow-key / hover selection: class toggle only, no DOM rebuild.
+function setSuggestionIndex(i: number, fillOmnibox: boolean) {
+  suggestionIndex = i;
+  [...suggestionsEl.children].forEach((el, j) =>
+    el.classList.toggle("selected", j === i),
+  );
+  if (fillOmnibox) {
+    omnibox.value =
+      i >= 0 && suggestions[i] ? suggestions[i].url : suggestionQuery;
+  }
+}
+
+/// Instant local matches from data already in the snapshot
+/// (bookmarks + open tabs). History joins a beat later via IPC and
+/// replaces the list in place — the dropdown never waits on it.
+function localSuggestions(query: string): Suggestion[] {
+  const q = query.toLowerCase();
+  const out: Suggestion[] = [];
+  const seen = new Set<string>();
+  const push = (url: string, title: string, kind: string) => {
+    if (seen.has(url) || out.length >= 8) return;
+    if (!url.toLowerCase().includes(q) && !title.toLowerCase().includes(q))
+      return;
+    seen.add(url);
+    out.push({ url, title, kind });
+  };
+  for (const b of snap?.bookmarks ?? []) push(b.url, b.title, "bookmark");
+  for (const t of snap?.tabs ?? []) {
+    if (t.url !== "about:blank") push(t.url, t.title, "history");
+  }
+  return out;
+}
+
 omnibox.addEventListener("input", () => {
-  window.clearTimeout(suggestionTimer);
+  if (IS_INTERNAL) return;
   const query = omnibox.value.trim();
+  suggestionQuery = omnibox.value;
   // Suggestions are local history/bookmarks only (never network);
   // the Privacy toggle hides even those.
   if (!query || snap?.settings.searchSuggestions === false) {
     hideSuggestions();
     return;
   }
-  suggestionTimer = window.setTimeout(async () => {
-    suggestions = await invoke<Suggestion[]>("suggestions", { query });
+  // Synchronous local render on the keystroke — no debounce.
+  const local = localSuggestions(query);
+  if (local.length > 0 || suggestions.length === 0) {
+    suggestions = local;
     suggestionIndex = -1;
     renderSuggestions();
-  }, 120);
+  }
+  // History via IPC immediately (no timer); stale replies dropped.
+  const seq = ++suggestionSeq;
+  void invoke<Suggestion[]>("suggestions", { query }).then((rows) => {
+    if (seq !== suggestionSeq || omnibox.value.trim() !== query) return;
+    const merged = [...rows];
+    for (const l of local) {
+      if (!merged.some((r) => r.url === l.url) && merged.length < 8)
+        merged.push(l);
+    }
+    suggestions = merged.slice(0, 8);
+    suggestionIndex = -1;
+    renderSuggestions();
+  });
 });
 
 omnibox.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown" && suggestions.length > 0) {
     e.preventDefault();
-    suggestionIndex = Math.min(suggestionIndex + 1, suggestions.length - 1);
-    renderSuggestions();
+    setSuggestionIndex(
+      Math.min(suggestionIndex + 1, suggestions.length - 1),
+      true,
+    );
   } else if (e.key === "ArrowUp" && suggestions.length > 0) {
     e.preventDefault();
-    suggestionIndex = Math.max(suggestionIndex - 1, -1);
-    renderSuggestions();
+    setSuggestionIndex(Math.max(suggestionIndex - 1, -1), true);
   } else if (e.key === "Enter" && suggestionIndex >= 0) {
     e.preventDefault();
     const target = suggestions[suggestionIndex];
@@ -4047,8 +4883,20 @@ omnibox.addEventListener("keydown", (e) => {
   }
 });
 
+// Outside click dismisses immediately (blur timeout is the backstop).
+document.addEventListener("mousedown", (e) => {
+  if (suggestions.length === 0) return;
+  const t = e.target as Node;
+  if (!suggestionsEl.contains(t) && !$("#omnibox-wrap").contains(t))
+    hideSuggestions();
+});
+
 omnibox.addEventListener("focus", () => omnibox.select());
 omnibox.addEventListener("blur", () => {
+  if (IS_INTERNAL) return;
+  // Native chrome Phase 1: omnibox editing temporarily reveals the
+  // webview strip over the native strip; blur hides it again.
+  if (snap?.nativeChrome) void invoke("native_chrome_omnibox_done");
   window.setTimeout(hideSuggestions, 120);
   const tab = activeTab();
   omnibox.value = tab && tab.url !== "about:blank" ? tab.url : "";
@@ -4056,6 +4904,7 @@ omnibox.addEventListener("blur", () => {
 
 $("#toolbar").addEventListener("submit", (e) => {
   e.preventDefault();
+  if (IS_INTERNAL) return;
   const input = omnibox.value.trim();
   if (!input) return;
   hideSuggestions();
@@ -4112,6 +4961,7 @@ $("#consent-banner-review").addEventListener("click", () => {
   openPanel("consent");
 });
 $("#panel-close").addEventListener("click", () => {
+  if (IS_INTERNAL) return;
   closeOverlay();
   void invoke("focus_content");
 });
@@ -4121,6 +4971,18 @@ $("#new-tab").addEventListener("click", async () => {
 });
 
 async function focusOmnibox() {
+  if (IS_INTERNAL) {
+    if (internalRoute === "newtab") {
+      const input = ntpEl.querySelector<HTMLInputElement>("#ntp-input");
+      input?.focus();
+      input?.select();
+    } else {
+      // Ask Rust to focus the native strip's omnibox; never focus the
+      // hidden web omnibox in this tab.
+      await invoke("focus_chrome").catch(() => undefined);
+    }
+    return;
+  }
   await invoke("focus_chrome");
   omnibox.focus();
   omnibox.select();
@@ -4129,9 +4991,18 @@ async function focusOmnibox() {
 // --- find bar ---
 
 function openFind() {
+  if (IS_INTERNAL) {
+    closeMenu();
+    findBar.hidden = false;
+    updateOverlay();
+    findInput.focus();
+    findInput.select();
+    return;
+  }
   closeExtPopup();
   panelKind = null;
   panel.hidden = true;
+  clearPanelDom();
   closeDropdown();
   hideSuggestions();
   findBar.hidden = false;
@@ -4144,6 +5015,11 @@ function openFind() {
 
 function closeFind() {
   findBar.hidden = true;
+  if (IS_INTERNAL) {
+    updateOverlay();
+    void invoke("stop_find");
+    return;
+  }
   syncInternalPage(true);
   updateOverlay();
   void invoke("stop_find");
@@ -4194,6 +5070,7 @@ async function handleShortcut(action: string) {
   // App mode: chromeless single page. Keep reload/find/fullscreen/
   // esc/print; tab/window/panel shortcuts have no UI to land in.
   if (
+    !IS_INTERNAL &&
     snap.appMode &&
     !["ctrl+r", "f5", "ctrl+f", "f11", "esc", "ctrl+p", "alt+left", "alt+right"].includes(action)
   ) {
@@ -4263,6 +5140,9 @@ async function handleShortcut(action: string) {
     case "ctrl+shift+delete":
       openClearData();
       break;
+    case "shift+esc":
+      openInternalTab("taskmanager");
+      break;
     case "ctrl+shift+s":
       await invoke("toggle_side_panel");
       break;
@@ -4270,7 +5150,7 @@ async function handleShortcut(action: string) {
       await invoke("split_focus_other");
       break;
     case "ctrl+l":
-      closeOverlay();
+      if (!IS_INTERNAL) closeOverlay();
       await focusOmnibox();
       break;
     case "ctrl+f":
@@ -4325,7 +5205,13 @@ async function handleShortcut(action: string) {
       await invoke("go_forward");
       break;
     case "esc":
-      if (dropdownKind) {
+      if (IS_INTERNAL) {
+        // Dismiss transient layers only; the internal page itself is
+        // a tab and stays. Loading-stop still applies.
+        if (!findBar.hidden) closeFind();
+        else if (!contextMenu.hidden) closeMenu();
+        else if (activeTab()?.loading) await invoke("stop_loading");
+      } else if (dropdownKind) {
         closeDropdown();
       } else if (panelKind || !findBar.hidden || suggestions.length > 0 || !contextMenu.hidden || !consentBanner.hidden) {
         closeOverlay();
@@ -4368,7 +5254,9 @@ window.addEventListener("keydown", (e) => {
     else if (key === "=" || key === "+") action = "ctrl+=";
     else if (key === "-") action = "ctrl+-";
     else if (/^[0-9]$/.test(key)) action = `ctrl+${key}`;
-  } else if (e.altKey && key === "arrowleft") action = "alt+left";
+  } else if (e.shiftKey && key === "escape" && !e.ctrlKey && !e.metaKey && !e.altKey)
+    action = "shift+esc";
+  else if (e.altKey && key === "arrowleft") action = "alt+left";
   else if (e.altKey && key === "arrowright") action = "alt+right";
   else if (key === "f5") action = "f5";
   else if (key === "f11") action = "f11";
@@ -4446,6 +5334,7 @@ function renderPermissionBar() {
 }
 
 void listen<PermissionRequest>("vayuna://permission-request", (event) => {
+  if (IS_INTERNAL) return;
   const req = event.payload;
   if (
     !permissionQueue.some((q) => q.host === req.host && q.kind === req.kind)
@@ -4455,6 +5344,10 @@ void listen<PermissionRequest>("vayuna://permission-request", (event) => {
   }
 });
 void listen<string>("vayuna://extension-error", (event) => {
+  if (IS_INTERNAL) {
+    if (internalRoute === "extensions") void renderExtensionsPanel();
+    return;
+  }
   void refreshToolbarExtensions();
   if (effectivePanelKind() === "extensions") void renderExtensionsPanel();
   else showNotice(`Extension: ${event.payload}`);
@@ -4462,6 +5355,7 @@ void listen<string>("vayuna://extension-error", (event) => {
 void listen<Snapshot>("vayuna://state", (event) => render(event.payload));
 // Clicking the page (content webview focus) closes menus/suggestions.
 void listen("vayuna://content-focus", () => {
+  if (IS_INTERNAL) return;
   if (!contextMenu.hidden) closeMenu();
   if (dropdownKind) closeDropdown();
   if (suggestions.length > 0) hideSuggestions();
@@ -4469,10 +5363,16 @@ void listen("vayuna://content-focus", () => {
   if (extPopup) closeExtPopup();
 });
 void listen<string>("vayuna://ext-popup-closed", (event) => {
+  if (IS_INTERNAL) return;
   // Ignore stale close events for a previous popup (label mismatch).
   if (extPopup && extPopup.label === event.payload) closeExtPopup(false);
 });
 void listen<string>("vayuna://ext-popup-fallback", (event) => {
+  if (IS_INTERNAL) return;
+  showNotice(event.payload);
+});
+void listen<string>("vayuna://notice", (event) => {
+  if (IS_INTERNAL) return;
   showNotice(event.payload);
 });
 
@@ -4511,20 +5411,56 @@ document.addEventListener("contextmenu", (e) => {
 });
 
 void listen<string>("vayuna://shortcut", (event) => {
+  // Internal tabs: only the active one may act on a broadcast
+  // shortcut, otherwise every open internal tab would e.g. open a
+  // new tab. (Keydown while this page is focused is handled locally
+  // by the window keydown listener regardless.)
+  if (IS_INTERNAL && !internalRouteIsActiveTab()) return;
   void handleShortcut(event.payload);
+});
+
+// Native chrome strip (Phase 1) actions that live in the webview:
+// menus/dropdowns, tab context menu, omnibox focus, bookmark clicks.
+void listen<string>("vayuna://native-chrome", (event) => {
+  // Strip actions (dropdowns, tab menu, omnibox, bookmark navigate):
+  // in native mode Rust executes these itself / in the strip. An
+  // internal tab must not replay them.
+  if (IS_INTERNAL) return;
+  const action = event.payload;
+  if (action === "focus-omnibox") {
+    void focusOmnibox();
+  } else if (action.startsWith("dropdown:")) {
+    const kind = action.slice("dropdown:".length);
+    if (kind === "main" || kind === "bookmarks" || kind === "extensions" || kind === "downloads" || kind === "siteinfo") {
+      toggleDropdown(kind);
+    }
+  } else if (action.startsWith("tab-menu:")) {
+    const [, id, x] = action.split(":");
+    const tab = snap?.tabs.find((t) => t.id === Number(id));
+    if (tab) tabMenu(tab, Number(x) || 8);
+  } else if (action.startsWith("navigate:")) {
+    void invoke("navigate", { input: action.slice("navigate:".length) });
+  } else if (action === "home") {
+    const home = snap?.settings.homepageUrl?.trim();
+    void invoke("navigate", { input: home || "vayuna://newtab" });
+  }
 });
 
 let resizeRaf = 0;
 window.addEventListener("resize", () => {
   cancelAnimationFrame(resizeRaf);
   resizeRaf = requestAnimationFrame(() => {
+    if (IS_INTERNAL) {
+      updateOverlay(true);
+      return;
+    }
     if (!snap) return;
-    bookmarksSignature = "";
+    bookmarksSignature = -1;
     renderBookmarks();
     if (extPopup) {
       extPopupFrame.style.height = `${Math.min(488, Math.max(128, maxOverlayHeight() - 4))}px`;
       updateOverlay(true);
-    } else if (dropdownKind || !contextMenu.hidden) {
+    } else if (dropdownKind || !contextMenu.hidden || suggestions.length > 0) {
       updateOverlay(true);
     }
   });
@@ -4532,6 +5468,19 @@ window.addEventListener("resize", () => {
 
 void invoke<Snapshot>("get_state").then(async (initial) => {
   render(initial);
+  if (IS_INTERNAL) {
+    if (
+      internalRoute === "newtab" &&
+      !initial.settings.consentDone &&
+      !initial.appMode
+    ) {
+      consentBanner.hidden = false;
+      updateOverlay(true);
+    } else if (internalRoute === "newtab") {
+      ntpEl.querySelector<HTMLInputElement>("#ntp-input")?.focus();
+    }
+    return;
+  }
   if (IS_SIDEPANEL) return;
   void refreshToolbarExtensions();
   if (!initial.settings.consentDone && !initial.appMode) {
@@ -5110,7 +6059,8 @@ function renderTabSearchPanel() {
     }
   });
   void query();
-  void invoke("focus_chrome").then(() => input.focus());
+  if (IS_INTERNAL) input.focus();
+  else void invoke("focus_chrome").then(() => input.focus());
 }
 
 // Side panel webview (?sidepanel=1): bookmarks / history / downloads /
@@ -5213,7 +6163,9 @@ function renderSidePanel() {
 
 // Full-page panels track window height.
 window.addEventListener("resize", () => {
-  layoutBookmarksBar();
+  // (Bookmarks bar reflow happens in the earlier resize handler via
+  // renderBookmarks; calling layoutBookmarksBar again here would run
+  // on the already-pruned overflow DOM.)
   // Re-clamp open menu/dropdown to the new window height and force the
   // shaped region to be recomputed (stale region after resize/scale
   // change is a ghost/sliver source).
@@ -5224,7 +6176,7 @@ window.addEventListener("resize", () => {
   if (!contextMenu.hidden) {
     contextMenu.style.maxHeight = `${Math.max(80, maxOverlayHeight() - 8)}px`;
     menuHeight = clampOverlay(contextMenu.offsetHeight + 4);
-    menuX = Math.max(4, Math.min(menuX, window.innerWidth - 268));
+    menuX = Math.max(4, Math.min(menuX, window.innerWidth - 288));
     contextMenu.style.left = `${menuX}px`;
   }
   updateOverlay(true);
@@ -5237,6 +6189,25 @@ if (hot) {
   hot.accept(() => window.location.reload());
 }
 
+
+// Internal tab boot: open the hash route immediately (shell + any
+// self-fetching page), the first snapshot render completes pages
+// that need settings/bookmarks. Hash changes re-route in place if
+// Rust reuses this webview for another internal page.
+if (IS_INTERNAL && internalRoute) {
+  openInternalRoute(internalRoute);
+  window.addEventListener("hashchange", () => {
+    const next = parseInternalRoute();
+    if (next !== internalRoute) openInternalRoute(next);
+  });
+  // Task manager sampling only while visible: a background internal
+  // tab must not keep invoking task_manager_data every second.
+  document.addEventListener("visibilitychange", () => {
+    if (internalRoute !== "taskmanager") return;
+    if (document.hidden) stopTaskManagerRefresh();
+    else openInternalRoute("taskmanager");
+  });
+}
 
 // Auto-backup: startup + periodic (Rust no-ops unless sync is enabled
 // with a saved passphrase). Newest bundle wins; previous kept as backup.

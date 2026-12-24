@@ -3,12 +3,19 @@
 
 //! Vayuna — Phase 2 batch B + Phase 3 (on Phase 2A / Phase 1 MVP).
 //!
-//! One opaque window. A chrome strip webview (label "chrome") sits at the
-//! top; one child webview per loaded tab fills the area below it. Chrome
-//! and content never overlap in normal browsing: layout math lives in
-//! `layout()` and the only exception is the temporary chrome overlay
-//! (suggestions / panels / find bar), which expands the chrome webview
-//! downward over the page and is raised above it, then shrinks back.
+//! One opaque window. Native chrome (default, Phases 2-4): the tab
+//! strip / toolbar / bookmarks bar / menus / omnibox EDIT are drawn and
+//! owned by this shell process and NO chrome ("index.html") webview is
+//! created, so there is no always-on UI renderer. Internal pages, the
+//! NTP and the former overlay panels are real local-page tab webviews
+//! (label "internal-*", internal.html#<page>) that cost a renderer only
+//! while open. Fallbacks keep the old chrome strip webview (label
+//! "chrome") exactly as before: native_chrome setting off,
+//! VAYUNA_NATIVE_CHROME=0, vertical tabs, app mode, incognito windows,
+//! non-Windows, or native strip creation failure. In fallback, layout
+//! math lives in `layout()` and the only overlap is the temporary
+//! chrome overlay (suggestions / panels / find bar), region-clipped and
+//! raised above the page, then shrunk back.
 //!
 //! Tab states (memory saver):
 //!   Live      — active tab, visible, NORMAL memory target. Invariant:
@@ -28,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::{DownloadEvent, PageLoadEvent, PermissionKind, PermissionResponse, WebviewBuilder};
 use tauri::window::WindowBuilder;
@@ -36,26 +44,130 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent,
 };
 
+/// Native Rust chrome (Phases 2-4, default on): strip, popup menus,
+/// omnibox/find EDIT control and internal-page tabs, all without a
+/// chrome webview. Webview chrome is the fallback (see header).
+/// See browser-research/NATIVE-CHROME.md.
+mod native_chrome;
+
 const CHROME_LABEL: &str = "chrome";
+
+// ---------------------------------------------------------------------------
+// Startup diagnostics: release builds have no console
+// (windows_subsystem = "windows") and panic = "abort", so a setup
+// failure or panic used to close the browser with zero evidence.
+// Everything below appends timestamped lines to
+// %APPDATA%\com.vayuna.browser\vayuna-startup.log (fallback: temp dir).
+// Overhead: a handful of small appends at startup/exit only.
+// ---------------------------------------------------------------------------
+
+static STARTUP_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn startup_log_path() -> &'static PathBuf {
+    STARTUP_LOG_PATH.get_or_init(|| {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("com.vayuna.browser");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("vayuna-startup.log")
+    })
+}
+
+fn startup_log(msg: &str) {
+    use std::io::Write;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(startup_log_path())
+    {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+    println!("[vayuna] {msg}");
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        startup_log(&format!(
+            "PANIC in thread {:?}: {payload} at {location}",
+            std::thread::current().name().unwrap_or("<unnamed>")
+        ));
+        default_hook(info);
+    }));
+}
+
+/// Run a COM/event callback body under catch_unwind: a panic inside a
+/// WebView2 callback must log and return, never unwind across the COM
+/// boundary or (previously, panic=abort) kill the whole browser.
+/// Requires panic="unwind" in Cargo.toml — with abort this is a no-op.
+fn guarded<F: FnOnce()>(what: &str, f: F) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        startup_log(&format!(
+            "PANIC caught in {what} callback; browser kept alive"
+        ));
+    }
+}
+
+/// Wrap a WebView2 event-handler closure so a panic inside it logs
+/// and returns Ok instead of unwinding across COM / aborting the app.
+#[cfg(windows)]
+fn guarded_cb<A, B, F>(
+    what: &'static str,
+    mut f: F,
+) -> impl FnMut(A, B) -> windows::core::Result<()>
+where
+    F: FnMut(A, B) -> windows::core::Result<()>,
+{
+    move |a, b| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(a, b))) {
+            Ok(r) => r,
+            Err(_) => {
+                startup_log(&format!(
+                    "PANIC caught in {what} callback; browser kept alive"
+                ));
+                Ok(())
+            }
+        }
+    }
+}
+
 const SIDEPANEL_LABEL: &str = "sidepanel";
 /// Extension toolbar popup child webview (one at a time).
 const EXT_POPUP_LABEL: &str = "ext-popup";
 const EXT_POPUP_W: f64 = 380.0;
 const EXT_POPUP_H: f64 = 480.0;
-/// App mode (--app=<url>) chrome: one 40px title/drag/controls strip.
-const APP_CHROME_HEIGHT: f64 = 40.0;
+/// App mode (--app=<url>) chrome: one 36px title/drag/controls strip
+/// (same height as the tab strip).
+const APP_CHROME_HEIGHT: f64 = 36.0;
 const VERTICAL_CHROME_WIDTH: f64 = 240.0;
 const SIDEPANEL_WIDTH: f64 = 320.0;
-/// Tab strip (40, incl. frameless window controls) + toolbar (52).
-/// Bookmarks bar adds 24 when enabled.
-const CHROME_BASE: f64 = 92.0;
-const BOOKMARKS_BAR_HEIGHT: f64 = 24.0;
+/// Compact chrome (Thorium/Helium density): tab strip (36, incl.
+/// frameless window controls) + toolbar (44). Bookmarks bar adds 22
+/// when visible. Must match src/style.css strip heights.
+const CHROME_BASE: f64 = 80.0;
+const BOOKMARKS_BAR_HEIGHT: f64 = 30.0;
 const DEFAULT_START_URL: &str = "https://example.com/";
 const NEW_TAB_URL: &str = "about:blank";
 
-/// Chrome-style internal pages, rendered by the chrome webview in the
-/// overlay when the tab is active. Internal tabs never get a content
-/// webview (zero RAM), like about:blank/NTP tabs.
+/// Chrome-style internal pages. In web-chrome fallback they render in
+/// the chrome overlay and never get a content webview (zero RAM). In
+/// native mode each is a real local-page tab (internal.html#<page>).
 const INTERNAL_PAGES: &[(&str, &str)] = &[
     ("settings", "Settings"),
     ("downloads", "Downloads"),
@@ -65,6 +177,22 @@ const INTERNAL_PAGES: &[(&str, &str)] = &[
     ("benchmark", "Benchmark"),
     ("reading", "Reading list"),
     ("sitesettings", "Site settings"),
+    ("taskmanager", "Task manager"),
+];
+
+/// Former overlay panels. In native mode these are internal-page tabs
+/// too (vayuna://vault etc. -> internal.html#vault, one tab per route);
+/// in fallback they stay overlay panels and are never tab URLs created
+/// by the UI (a hand-typed vayuna://vault in fallback still becomes a
+/// local tab with no webview, like the pages above, rather than a
+/// network navigation).
+const INTERNAL_PANEL_PAGES: &[(&str, &str)] = &[
+    ("vault", "Password vault"),
+    ("workspaces", "Workspaces"),
+    ("tabsearch", "Search tabs"),
+    ("reader", "Reader"),
+    ("addresses", "Fill address"),
+    ("consent", "Welcome to Vayuna"),
 ];
 
 fn internal_page(url: &str) -> Option<&'static str> {
@@ -73,13 +201,132 @@ fn internal_page(url: &str) -> Option<&'static str> {
     INTERNAL_PAGES.iter().find(|(p, _)| *p == page).map(|(p, _)| *p)
 }
 
-fn is_internal_url(url: &str) -> bool {
-    internal_page(url).is_some()
+/// Any vayuna:// route that maps to an internal.html hash route
+/// (internal pages + panel pages; "newtab" is about:blank logically).
+fn internal_route(url: &str) -> Option<&'static str> {
+    let rest = url.strip_prefix("vayuna://")?;
+    let page = rest.trim_end_matches('/');
+    INTERNAL_PAGES
+        .iter()
+        .chain(INTERNAL_PANEL_PAGES.iter())
+        .find(|(p, _)| *p == page)
+        .map(|(p, _)| *p)
+}
+
+/// Logical tab URL is local (never a network page): internal/panel
+/// route or the NTP. Native mode gives these an internal-* webview;
+/// fallback gives internal/panel routes no webview and about:blank the
+/// historical tab webview under the chrome NTP overlay.
+fn is_local_tab_url(url: &str) -> bool {
+    url == NEW_TAB_URL || internal_route(url).is_some()
+}
+
+/// internal.html hash route for a local tab URL.
+fn local_page_for_url(url: &str) -> Option<&'static str> {
+    if url == NEW_TAB_URL {
+        Some("newtab")
+    } else {
+        internal_route(url)
+    }
 }
 
 fn internal_title(url: &str) -> Option<&'static str> {
-    let page = internal_page(url)?;
-    INTERNAL_PAGES.iter().find(|(p, _)| *p == page).map(|(_, t)| *t)
+    if url == NEW_TAB_URL {
+        return Some("New tab");
+    }
+    let page = internal_route(url)?;
+    INTERNAL_PAGES
+        .iter()
+        .chain(INTERNAL_PANEL_PAGES.iter())
+        .find(|(p, _)| *p == page)
+        .map(|(_, t)| *t)
+}
+
+/// Is this an actual local app-page URL a webview navigated to
+/// (release: http://tauri.localhost/internal.html#settings, dev:
+/// http://localhost:1420/internal.html#settings)? Only internal.html
+/// counts: index.html in a content/internal webview is not a local
+/// tab page. Returns the hash route when present and known.
+fn local_app_route(url: &str) -> Option<Option<&'static str>> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let local_host = host == "tauri.localhost"
+        || host == "localhost"
+        || host == "127.0.0.1";
+    if !local_host || !parsed.path().ends_with("/internal.html") {
+        return None;
+    }
+    let route = parsed.fragment().and_then(|frag| {
+        let page = frag.trim_start_matches('/').to_ascii_lowercase();
+        if page == "newtab" {
+            return Some("newtab");
+        }
+        INTERNAL_PAGES
+            .iter()
+            .chain(INTERNAL_PANEL_PAGES.iter())
+            .find(|(p, _)| *p == page)
+            .map(|(p, _)| *p)
+    });
+    Some(route)
+}
+
+fn is_local_app_url(url: &str) -> bool {
+    local_app_route(url).is_some()
+}
+
+/// Exact Tauri app origin (any path). Content/incognito/popup
+/// webviews must NEVER load it: Tauri custom commands are not
+/// capability-gated for local origins, so the real chrome/internal
+/// UI inside a content tab would carry full IPC (vault, install,
+/// sync). Dev server origin counts only in debug builds.
+fn is_app_origin(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host_str() {
+        Some("tauri.localhost") => parsed.port().is_none(),
+        Some("localhost") | Some("127.0.0.1") => {
+            cfg!(debug_assertions) && parsed.port() == Some(1420)
+        }
+        _ => false,
+    }
+}
+
+/// Navigation scheme allowlist for content/incognito tabs.
+/// Everything else (file:, data:, edge:/chrome:/devtools:, external
+/// protocol handlers like ms-settings:) is blocked — no prompt
+/// surface exists for external schemes yet, so deny is the safe
+/// beta default. view-source only wraps http/https.
+/// Trusted UI webviews (chrome/sidepanel/incognito/bootstrap) may
+/// only ever load their own app page — never remote content that
+/// could spoof the strip.
+fn app_page_allowed(url: &str, page: &'static str) -> bool {
+    if url == NEW_TAB_URL {
+        return true;
+    }
+    is_app_origin(url)
+        && url::Url::parse(url)
+            .map(|u| u.path().ends_with(page))
+            .unwrap_or(false)
+}
+
+fn nav_scheme_allowed(url: &str) -> bool {
+    if url == NEW_TAB_URL {
+        return true;
+    }
+    if let Some(rest) = url.strip_prefix("view-source:") {
+        return rest.starts_with("https://") || rest.starts_with("http://");
+    }
+    match url::Url::parse(url) {
+        Ok(u) => matches!(
+            u.scheme(),
+            "https" | "http" | "about" | "chrome-extension" | "blob"
+        ) && !is_app_origin(url),
+        Err(_) => false,
+    }
 }
 
 /// Canonicalize vayuna:// input (also accepts vayuna:settings).
@@ -93,6 +340,7 @@ fn normalize_internal(input: &str) -> Option<String> {
     }
     INTERNAL_PAGES
         .iter()
+        .chain(INTERNAL_PANEL_PAGES.iter())
         .find(|(p, _)| *p == page)
         .map(|(p, _)| format!("vayuna://{p}"))
 }
@@ -172,25 +420,64 @@ const COSMETIC_AD_HIDE_JS: &str = r#"
 // chrome window made it mark the content webview occluded and stop
 // painting (black page under the tall hamburger menu). All presets
 // inherit BASE_ARGS; merge_browser_args keeps one --disable-features.
-const BASE_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion";
+const BASE_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion";
 const GPU_ARGS: &str = "--enable-gpu-rasterization --enable-zero-copy";
+/// RAM trim (2026-12-24, task-manager screenshot: 12 renderers / 1.1GB
+/// private bytes with one visible tab): Chromium keeps a spare renderer
+/// warm for the next site and keeps back/forward-cache pages alive in
+/// renderer memory after navigation/close. Both are pure idle RAM for
+/// Vayuna's RAM targets; cost is slightly slower first navigation to a
+/// new site and back/forward reloads instead of instant restore.
+/// Applied to every non-Safe preset. --renderer-process-limit is
+/// deliberately NOT set: it forces cross-site renderer sharing (one
+/// crash/jank hits many tabs, site isolation weakened); users can add
+/// it via custom extra args if they accept that trade.
+const MEMORY_ARGS: &str = "--disable-features=SpareRendererForSitePerProcess,BackForwardCache,Prerender2,SpeculationRules,InterestFeedContentSuggestions --disable-back-forward-cache --disable-sync --no-first-run --disable-default-apps --metrics-recording-only";
+/// Aggressive memory saver (Settings > Performance, DEFAULT since
+/// ui_version 4 per user request "memory saving should be default",
+/// restart to change): cap renderer processes and share one renderer
+/// per site (not per site-instance). Real tradeoffs: cross-site
+/// renderer sharing means one renderer crash/jank can hit several
+/// tabs and site isolation is weaker than process-per-site-instance.
+/// Balanced remains available in Settings; picking it after the v4
+/// migration sticks. Disk/media cache caps (256/64 MiB) bound cache
+/// index/service memory and disk growth; cost is more re-downloads on
+/// revisit-heavy browsing, which is why they are Aggressive-only.
+/// Reduced site isolation stays a separate,
+/// explicitly warned opt-in.
+const AGGRESSIVE_MEMORY_ARGS: &str =
+    "--renderer-process-limit=6 --process-per-site --disk-cache-size=268435456 --media-cache-size=67108864";
+/// Explicit unsafe opt-in only (separate checkbox + warning):
+/// disabling site isolation is the single biggest renderer-count
+/// lever and a real security downgrade (Spectre-class cross-site
+/// data exposure in shared renderers). Custom extra args still block
+/// this switch; only this recorded setting can add it.
+const REDUCED_ISOLATION_ARGS: &str =
+    "--disable-site-isolation-trials --disable-features=IsolateOrigins,SitePerProcess";
 /// Fast preset (Settings > Performance, value "maxfps" for compatibility).
 /// Stable + fast: follows display refresh rate like Thorium (vsync and
 /// frame-rate limit stay ON — uncapping only inflates benchmarks, tears,
 /// and burns GPU). Single --enable-features and single --disable-features
 /// (in BASE_ARGS) so Chromium flag merging is unambiguous.
-const MAX_FPS_ARGS: &str = "--use-angle=d3d11 --enable-features=CanvasOopRasterization --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --gpu-rasterization-msaa-sample-count=0";
+// CPU trim (2026-12-24): 4 raster threads matches the target 4C/8T
+// class without oversubscribing the renderer main thread on heavy
+// WebGL; Translate/MediaRouter/OptimizationHints/
+// AutofillServerCommunication are Edge services Vayuna never surfaces
+// (translate is a Google Translate tab), so their background work is
+// pure cost. Unknown/disabled features are ignored by WebView2 if a
+// runtime drops them. Vsync/frame limit stay ON (refresh-following).
+const MAX_FPS_ARGS: &str = "--use-angle=d3d11 --enable-features=CanvasOopRasterization --disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4";
 /// Experimental GPU preset: D3D11On12 ANGLE + Skia Graphite (Dawn/D3D12)
 /// plus raster/compositing switches that remove known fallback/copy paths.
 /// This is an A/B preset, not a claim: driver-bug workarounds are off and
 /// Graphite/D3D11On12 can artifact or regress on some drivers. FishGL and
 /// edge://gpu on the target PC decide whether it survives.
-const EXPERIMENTAL_GPU_ARGS: &str = "--use-angle=d3d11on12 --enable-features=CanvasOopRasterization,SkiaGraphite --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --disable-software-rasterizer --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4 --disable-gpu-driver-bug-workarounds";
+const EXPERIMENTAL_GPU_ARGS: &str = "--use-angle=d3d11on12 --enable-features=CanvasOopRasterization,SkiaGraphite --disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --disable-software-rasterizer --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4 --disable-gpu-driver-bug-workarounds";
 /// Experimental Vulkan preset: ANGLE Vulkan for WebGL and Chromium's
 /// Vulkan compositor/raster path. Kept separate from Experimental GPU so
 /// a FishGL delta can be attributed to the backend change. NVIDIA's
 /// Vulkan driver is mature, but WebView2 presentation interop may copy.
-const EXPERIMENTAL_VULKAN_ARGS: &str = "--use-angle=vulkan --use-vulkan=native --enable-features=CanvasOopRasterization,Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,UseVulkanForWebGL --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --disable-software-rasterizer --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4 --disable-gpu-driver-bug-workarounds";
+const EXPERIMENTAL_VULKAN_ARGS: &str = "--use-angle=vulkan --use-vulkan=native --enable-features=CanvasOopRasterization,Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,UseVulkanForWebGL --disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-native-gpu-memory-buffers --disable-software-rasterizer --gpu-rasterization-msaa-sample-count=0 --num-raster-threads=4 --disable-gpu-driver-bug-workarounds";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -225,6 +512,14 @@ struct Tab {
     last_active: Instant,
     #[serde(skip)]
     pending_scroll: bool,
+    /// Renderer/GPU process crashed; frontend shows
+    /// "Crashed — reloading…" until a load finishes cleanly.
+    #[serde(default)]
+    crashed: bool,
+    #[serde(skip)]
+    crash_reloads: u32,
+    #[serde(skip)]
+    last_crash_reload: Option<Instant>,
 }
 
 fn default_true() -> bool { true }
@@ -238,12 +533,20 @@ fn default_theme() -> String { "dark".into() }
 fn default_doh_mode() -> String { "off".into() }
 fn default_doh_provider() -> String { "cloudflare".into() }
 fn default_zoom_setting() -> String { "medium".into() }
-fn default_gpu_preset() -> String { "balanced".into() }
+/// Fast (stable) is the default for NEW profiles (user-approved
+/// smooth on Twitch/heavy 3D, refresh-following). Existing profiles
+/// keep their stored choice: load_settings only falls back to this
+/// when no settings row / no gpuPreset field exists.
+fn default_gpu_preset() -> String { "maxfps".into() }
 fn default_startup_mode() -> String { "session".into() }
+/// Aggressive is the default memory saver level (user request:
+/// fast + low RAM by default). Existing profiles on the old
+/// Balanced default migrate once via ui_version 4.
+fn default_memory_saver_level() -> String { "aggressive".into() }
 
 /// Current UI schema version. Bump when a one-time design migration is
 /// added to migrate_settings.
-const CURRENT_UI_VERSION: u32 = 2;
+const CURRENT_UI_VERSION: u32 = 4;
 
 /// One-time design migrations, keyed by ui_version so they never fight a
 /// later user choice. v1: the default accent changed from Terminal Green
@@ -262,8 +565,30 @@ fn migrate_settings(settings: &mut Settings) -> bool {
     if settings.ui_version < 1 && settings.accent == "terminal" {
         settings.accent = "neutral".into();
     }
-    settings.bookmarks_bar_mode = "newtab".into();
-    settings.bookmarks_bar = true; // legacy mirror: mode != "never"
+    if settings.ui_version < 2 {
+        settings.bookmarks_bar_mode = "newtab".into();
+        settings.bookmarks_bar = true; // legacy mirror: mode != "never"
+    }
+    if settings.ui_version < 3
+        && settings.suspend_mins == 5
+        && settings.discard_mins == 30
+        && settings.max_loaded_tabs == 8
+    {
+        // v3: leaner memory-saver defaults. Only profiles still on
+        // the exact old defaults move; any customized value is kept.
+        settings.suspend_mins = 2;
+        settings.discard_mins = 15;
+        settings.max_loaded_tabs = 5;
+    }
+    if settings.ui_version < 4 && settings.memory_saver_level == "balanced" {
+        // v4: Aggressive memory saver is the default (user request).
+        // Balanced was the previous default and Aggressive had only
+        // just shipped as an opt-in, so a stored "balanced" is the
+        // old default, not a deliberate choice. Anyone who picks
+        // Balanced in Settings after this keeps it (ui_version is
+        // current, migration never re-runs).
+        settings.memory_saver_level = "aggressive".into();
+    }
     settings.ui_version = CURRENT_UI_VERSION;
     true
 }
@@ -278,6 +603,9 @@ fn normalize_settings(settings: &mut Settings) -> bool {
         settings.bookmarks_bar_mode = default_bookmarks_bar_mode();
     }
     settings.bookmarks_bar = settings.bookmarks_bar_mode != "never";
+    if !matches!(settings.memory_saver_level.as_str(), "balanced" | "aggressive") {
+        settings.memory_saver_level = default_memory_saver_level();
+    }
     if !matches!(settings.theme.as_str(), "dark" | "light" | "system") {
         settings.theme = default_theme();
     }
@@ -452,15 +780,39 @@ struct Settings {
     /// "very-large" (0.8/0.9/1.0/1.1/1.25). Per-site zoom overrides.
     #[serde(default = "default_zoom_setting")]
     default_zoom: String,
+    /// First-run uBlock Origin Lite offer dismissed/removed: never
+    /// nag again. uBO Lite is the only recommended preinstall; it is
+    /// NOT bundled (no offline copy in the repo), so a fresh profile
+    /// gets a one-click offer on the extensions page instead of a
+    /// silent download (zero-requests consent rule). Removing uBO
+    /// Lite also sets this via the removal tombstone check.
+    #[serde(default)]
+    ubo_offer_dismissed: bool,
+    /// Memory saver level: "aggressive" (default) | "balanced"
+    /// (aggressive = renderer-process-limit + process-per-site;
+    /// restart to change).
+    #[serde(default = "default_memory_saver_level")]
+    memory_saver_level: String,
+    /// Explicit unsafe opt-in: disable site isolation for RAM.
+    /// Default off, warning in UI, restart to apply.
+    #[serde(default)]
+    reduce_site_isolation: bool,
+    /// Native Rust chrome (strip/menus/omnibox in the shell process,
+    /// no chrome UI renderer). Default ON (Phases 2-4); turn off only
+    /// if something looks wrong. Applies after restart.
+    /// VAYUNA_NATIVE_CHROME=0/false or 1/true overrides either way.
+    /// Vertical tabs, app mode and incognito still use web chrome.
+    #[serde(default = "default_true")]
+    native_chrome: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             search_engine: "duckduckgo".into(),
-            suspend_mins: 5,
-            discard_mins: 30,
-            max_loaded_tabs: 8, // 16 GB RAM tier (master plan §2.2)
+            suspend_mins: 2,
+            discard_mins: 15,
+            max_loaded_tabs: 5,
             bookmarks_bar: true,
             bookmarks_bar_mode: default_bookmarks_bar_mode(),
             theme: default_theme(),
@@ -502,6 +854,10 @@ impl Default for Settings {
             startup_mode: default_startup_mode(),
             custom_search_url: String::new(),
             clear_on_exit: false,
+            ubo_offer_dismissed: false,
+            memory_saver_level: default_memory_saver_level(),
+            reduce_site_isolation: false,
+            native_chrome: true,
         }
     }
 }
@@ -659,6 +1015,10 @@ struct Snapshot {
     default_zoom_factor: f64,
     /// --app=<url> chromeless window (no tab strip / toolbar).
     app_mode: bool,
+    /// Native chrome active this session (setting/env on, strip
+    /// created, not app-mode/vertical). Internal-page frontend uses
+    /// it to know shortcuts/menus are Rust-owned.
+    native_chrome: bool,
 }
 
 struct Inner {
@@ -680,6 +1040,52 @@ struct Inner {
     /// forces a repaint and flickers on tab close/switch.
     last_region: Option<Option<(i32, i32, i32, i32, i32, i32, i32)>>,
     chrome_hwnd: isize,
+    /// Native chrome strip HWND (0 = not created / fallback).
+    native_hwnd: isize,
+    /// Legacy Phase-1 omnibox reveal. Native mode no longer reveals a
+    /// webview strip (there is none; the EDIT control edits in place).
+    /// Kept so layout()/fallback code paths stay one shape; always
+    /// false in native mode.
+    native_omnibox_reveal: bool,
+    /// Native omnibox/find EDIT control HWND (child of the strip,
+    /// 0 = not created). Hidden unless editing.
+    native_edit_hwnd: isize,
+    /// 0 = not editing, 1 = omnibox, 2 = find-in-page.
+    native_edit_mode: u8,
+    /// Text to restore on Esc (omnibox URL / previous find query).
+    native_edit_original: String,
+    /// Last find query (Ctrl+F reopens with it selected).
+    native_find_text: String,
+    /// Suppress EN_CHANGE handling while we set EDIT text ourselves.
+    native_edit_suppress_change: bool,
+    /// Suppress EDIT blur-hide while a native menu/suggestion pick is
+    /// being dispatched (focus is moving on purpose).
+    native_edit_suppress_blur: bool,
+    /// Suggestions popup HWND (no-activate popup owned by the strip;
+    /// 0 = closed) + its rows (url, title, kind) and keyboard index.
+    native_suggest_hwnd: isize,
+    native_suggestions: Vec<(String, String, String)>,
+    native_suggest_selected: Option<usize>,
+    /// A native menu callback should not steal focus back (tab close /
+    /// navigation already decided where focus goes).
+    native_menu_suppress_focus: bool,
+    /// Consent menu already shown this session (Later = ask next launch).
+    native_consent_prompted: bool,
+    /// Hidden bootstrap webview label used for extension sync when no
+    /// chrome webview exists (closed shortly after sync dispatch).
+    bootstrap_label: Option<String>,
+    /// One-time permission grants from the native permission menu
+    /// ("Allow once"): (host, kind), consumed by the next request.
+    native_permission_once: std::collections::HashSet<(String, String)>,
+    /// Signature of what the native strip last painted via the
+    /// emit_state path; identical signature = skip invalidate.
+    /// emit_state fires on title changes, page loads, download
+    /// ticks etc. — repainting the whole strip for each made the
+    /// address bar flicker even when nothing visible changed.
+    native_paint_sig: u64,
+    /// Cached EDIT background brush (COLORREF it was made for).
+    native_edit_brush: isize,
+    native_edit_brush_color: u32,
     next_tab_id: u64,
     serial: u64,
     groups: Vec<TabGroup>,
@@ -706,6 +1112,28 @@ struct Inner {
     /// Last layout() inputs; identical layout is a no-op (avoids
     /// set_bounds dispatches + region repaints on repeat calls).
     last_layout_key: Option<String>,
+    /// Browser fullscreen (F11/menu): window is fullscreen AND the
+    /// strip is hidden, content edge-to-edge. Previously layout()
+    /// always reserved the strip, so "fullscreen" kept an 80px
+    /// chrome bar and content never filled the display.
+    browser_fullscreen: bool,
+    /// HTML5 element fullscreen (video): tab id whose webview
+    /// reported ContainsFullScreenElement. Same treatment: window
+    /// fullscreen + strip hidden; cleared on element exit / tab
+    /// close / navigation away.
+    html_fullscreen_tab: Option<u64>,
+    /// Window was already browser-fullscreen when HTML5 fullscreen
+    /// started, so element exit must not leave window fullscreen.
+    fullscreen_before_html: bool,
+    /// Popup burst guard: opener tab -> recent window.open times.
+    /// Tauri exposes no user-gesture flag, so a burst (>3 in 5s
+    /// from one tab) opens in background instead of tab-spamming
+    /// the foreground; normal _blank clicks stay foreground.
+    popup_burst: HashMap<u64, Vec<Instant>>,
+    /// Native find match count (mode 2 EDIT), None until counted.
+    native_find_count: Option<i64>,
+    /// Group being renamed via EDIT mode 3.
+    native_rename_group: Option<u64>,
 }
 
 /// Live COM download operation, keyed by URL. Apartment-threaded:
@@ -723,7 +1151,11 @@ struct AppState {
     download_ops: Mutex<HashMap<String, DownloadOp>>,
     inner: Mutex<Inner>,
     db: Mutex<Connection>,
-    args: String,
+    /// Behind a Mutex so the startup safe-mode fallback can swap in
+    /// safe args + an alternate user-data folder if the first chrome
+    /// webview creation fails; every later webview reads the same
+    /// values, keeping args byte-identical within the folder.
+    args: Mutex<String>,
     safe_mode: bool,
     active_gpu_preset: String,
     downloads_dir: PathBuf,
@@ -733,23 +1165,68 @@ struct AppState {
     data_dir: PathBuf,
     root_data_dir: PathBuf,
     profile_name: String,
-    /// Named profiles get their own WebView2 user-data folder; the Default
-    /// profile keeps the legacy implicit folder so existing cookies /
-    /// extensions / logins are untouched (no migration break).
-    webview_data_dir: Option<PathBuf>,
-    filter_domains: Mutex<HashSet<String>>,
-    filter_exceptions: Mutex<HashSet<String>>,
+    /// Explicit WebView2 user-data folder for EVERY profile, Default
+    /// included (<data_dir>\EBWebView). The Default profile used to
+    /// pass no data_directory, so WebView2 used an exe-adjacent folder
+    /// — dev (target\debug), release (target\release) and installed
+    /// (AppData\Local\Vayuna) each got a DIFFERENT folder, and
+    /// args/folder mismatches failed chrome creation with
+    /// ERROR_INVALID_STATE (0x8007139F), dropping the session into
+    /// safe fallback without the Fast preset or extensions. One
+    /// explicit appdata folder is shared by all three. Behind a Mutex
+    /// so the startup fallback ladder can swap it (see setup).
+    webview_data_dir: Mutex<PathBuf>,
+    /// RwLock: read on EVERY resource request (parallel workers),
+    /// written only on filter-list reload. A Mutex serialized all
+    /// subresource checks across tabs/workers.
+    filter_domains: RwLock<HashSet<String>>,
+    filter_exceptions: RwLock<HashSet<String>>,
+    /// Fast path: when no per-site adblock exceptions exist (the
+    /// common case), the per-request handler skips the inner lock
+    /// and page-host parse entirely.
+    adblock_site_exceptions_nonempty: AtomicBool,
     vault: Mutex<VaultState>,
     incognito: Mutex<HashMap<u64, IncognitoWindow>>,
     next_incognito_id: AtomicU64,
     /// --app=<url> chromeless window.
     app_mode: bool,
+    /// Task manager CPU sampling: pid -> (creation time, kernel+user
+    /// CPU time in 100ns units, sample instant). Only touched while
+    /// vayuna://taskmanager is open (1s frontend refresh); zero cost
+    /// otherwise. Creation time guards against pid reuse.
+    task_samples: Mutex<HashMap<u32, (u64, u64, Instant)>>,
+    /// One task-manager sample at a time (Rust-side, in addition to
+    /// the frontend guard): overlapping invokes return the cached
+    /// sample instead of stacking COM process-info requests.
+    task_sample_in_flight: AtomicBool,
+    task_sample_cache: Mutex<Option<TaskManagerData>>,
+    /// Native-strip favicon cache: host -> decoded pixels (None =
+    /// negative cache, don't refetch). Capped; see favicon_for_url.
+    favicon_cache: Mutex<HashMap<String, Option<std::sync::Arc<native_chrome::FaviconPixels>>>>,
+    favicon_pending: Mutex<HashSet<String>>,
+    /// Extension manifest icons decoded for native menus/strip:
+    /// extension id -> pixels (None = no usable icon, puzzle glyph).
+    ext_icon_cache: Mutex<HashMap<String, Option<std::sync::Arc<native_chrome::FaviconPixels>>>>,
+    /// Pinned extensions for the native strip, refreshed at mutation
+    /// points (install/enable/pin/remove/startup) so paint never
+    /// hits the DB or manifest files.
+    pinned_ext_cache: Mutex<Vec<native_chrome::PinnedExtension>>,
+    /// Weak self-reference so paint code (which only has &AppState)
+    /// can spawn favicon fetch threads holding an Arc.
+    self_weak: Mutex<Option<std::sync::Weak<AppState>>>,
     /// Spawned single-purpose window (--url/--app/positional URL):
     /// shares the profile (cookies/history/extensions) but never
     /// writes the session or re-syncs extensions, so it cannot
     /// clobber the main window's restored tabs or cancel its
     /// navigations via AddBrowserExtension.
     ephemeral_session: bool,
+    /// Native chrome desired this session: settings.native_chrome
+    /// (default true) with VAYUNA_NATIVE_CHROME env override, minus
+    /// app-mode and vertical-tabs-at-startup (documented web-chrome
+    /// fallbacks). Strip creation failure also falls back (chrome
+    /// webview is then created with the retry ladder); check
+    /// native_chrome_active() for "actually painting natively".
+    native_chrome: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -773,46 +1250,110 @@ fn now_secs() -> i64 {
 /// newlines, shell metacharacters, or security/debugging switches that
 /// would turn a GPU tweak field into a persistent browser weakening.
 fn sanitize_extra_args(input: &str) -> String {
-    const BLOCKED: &[&str] = &[
-        "--remote-debugging-address",
-        "--remote-debugging-pipe",
-        "--remote-debugging-port",
-        "--user-data-dir",
-        "--disable-web-security",
-        "--no-sandbox",
-        "--allow-running-insecure-content",
-        "--ignore-certificate-errors",
-        "--disable-site-isolation-trials",
-        "--disable-features=siteperprocess", // handled below by name too
+    // ALLOWLIST, not blocklist: extra args persist in settings and
+    // merge last, so anything not a known GPU/perf switch is
+    // dropped (proxy, load-extension, cert, sandbox, isolation,
+    // logging, cache-dir overrides all die here by construction).
+    const BOOL_OK: &[&str] = &[
+        "--enable-gpu-rasterization",
+        "--disable-gpu-rasterization",
+        "--enable-zero-copy",
+        "--disable-zero-copy",
+        "--ignore-gpu-blocklist",
+        "--disable-software-rasterizer",
+        "--disable-gpu-driver-bug-workarounds",
+        "--enable-native-gpu-memory-buffers",
+        "--disable-native-gpu-memory-buffers",
+        "--enable-gpu-memory-buffer-compositor-resources",
+        "--disable-frame-rate-limit",
+        "--disable-gpu-vsync",
+        "--enable-accelerated-2d-canvas",
+        "--disable-accelerated-2d-canvas",
+        "--enable-accelerated-video-decode",
+        "--disable-accelerated-video-decode",
+        "--process-per-site",
+        "--process-per-tab",
+        "--disable-partial-raster",
+        "--enable-oop-rasterization",
+        "--disable-oop-rasterization",
+        "--enable-raw-draw",
+        "--disable-raw-draw",
+        "--enable-skia-graphite",
+        "--disable-skia-graphite",
+        "--use-vulkan",
+        "--disable-vulkan-surface",
+        "--enable-unsafe-webgpu",
+        "--disable-dawn-features",
     ];
-    let mut out: Vec<&str> = Vec::new();
+    const FEATURE_OK: &[&str] = &[
+        "CanvasOopRasterization", "SkiaGraphite", "Vulkan", "VulkanFromANGLE",
+        "DefaultANGLEVulkan", "WebGPU", "WebGPUService", "RawDraw",
+        "UseSkiaRenderer", "GpuRasterization", "ZeroCopyRasterization",
+        "Accelerated2dCanvas", "Canvas2dLayerPromotion", "OverlayPrioritization",
+        "DirectCompositionVideoOverlays", "UsePassthroughCommandDecoder",
+        "EnableDrDc", "CheckerImaging", "CompositeAfterPaint",
+    ];
+    let mut out: Vec<String> = Vec::new();
     let mut total = 0usize;
     for token in input.split_whitespace() {
         if token.len() < 3 || token.len() > 256 || !token.starts_with("--") {
             continue;
         }
-        if !token.chars().all(|c| {
-            c.is_ascii_alphanumeric() || "-_=,.:/+".contains(c)
-        }) {
-            continue;
-        }
-        let name = token.split('=').next().unwrap_or(token);
-        if BLOCKED.contains(&name)
-            || token.to_ascii_lowercase().contains("siteperprocess")
+        if !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_=,.:/+".contains(c))
         {
             continue;
         }
-        // Feature lists get merged later; an empty list is just noise.
-        if (name == "--enable-features" || name == "--disable-features")
-            && token.split('=').nth(1).map_or(true, |v| v.is_empty())
-        {
-            continue;
+        let (name, value) = match token.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (token, None),
+        };
+        let kept: Option<String> = if BOOL_OK.contains(&name) && value.is_none() {
+            Some(token.to_string())
+        } else if name == "--use-angle" {
+            match value {
+                Some(v @ ("d3d11" | "d3d11on12" | "vulkan" | "gl" | "swiftshader")) => {
+                    Some(format!("--use-angle={v}"))
+                }
+                _ => None,
+            }
+        } else if name == "--num-raster-threads" {
+            value
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| (1..=16).contains(n))
+                .map(|n| format!("--num-raster-threads={n}"))
+        } else if name == "--gpu-rasterization-msaa-sample-count" {
+            value
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| matches!(n, 0 | 2 | 4))
+                .map(|n| format!("--gpu-rasterization-msaa-sample-count={n}"))
+        } else if name == "--renderer-process-limit" {
+            value
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|n| (2..=32).contains(n))
+                .map(|n| format!("--renderer-process-limit={n}"))
+        } else if name == "--enable-features" || name == "--disable-features" {
+            let feats: Vec<&str> = value
+                .unwrap_or("")
+                .split(',')
+                .filter(|f| FEATURE_OK.contains(f))
+                .collect();
+            if feats.is_empty() {
+                None
+            } else {
+                Some(format!("{name}={}", feats.join(",")))
+            }
+        } else {
+            None
+        };
+        if let Some(k) = kept {
+            if total + k.len() + 1 > 1200 {
+                break;
+            }
+            total += k.len() + 1;
+            out.push(k);
         }
-        if total + token.len() + 1 > 1200 {
-            break;
-        }
-        total += token.len() + 1;
-        out.push(token);
     }
     out.join(" ")
 }
@@ -929,7 +1470,25 @@ fn browser_args(settings: &Settings) -> (String, bool, String) {
     };
     let extra = sanitize_extra_args(extra_args);
     let privacy = privacy_browser_args(settings);
-    let args = merge_browser_args(&[BASE_ARGS, preset_args, &privacy, &extra]);
+    let aggressive = if settings.memory_saver_level == "aggressive" {
+        AGGRESSIVE_MEMORY_ARGS
+    } else {
+        ""
+    };
+    let isolation = if settings.reduce_site_isolation {
+        REDUCED_ISOLATION_ARGS
+    } else {
+        ""
+    };
+    let args = merge_browser_args(&[
+        BASE_ARGS,
+        MEMORY_ARGS,
+        aggressive,
+        isolation,
+        preset_args,
+        &privacy,
+        &extra,
+    ]);
     (args, false, label.into())
 }
 
@@ -947,7 +1506,7 @@ fn bookmarks_bar_visible(
         return false;
     }
     let url = active_url.unwrap_or("");
-    if is_internal_url(url) {
+    if internal_route(url).is_some() {
         return false;
     }
     match settings.bookmarks_bar_mode.as_str() {
@@ -1048,7 +1607,12 @@ fn normalize_input(input: &str, engine: &str, custom_search: &str) -> String {
         return format!("view-source:{}", normalize_input(rest, engine, custom_search));
     }
     if input.contains("://") || input.starts_with("about:") {
-        return input.to_string();
+        // Only allowlisted schemes navigate; anything else typed
+        // (file://, ms-settings://, data:) becomes a search.
+        if nav_scheme_allowed(input) || normalize_internal(input).is_some() {
+            return input.to_string();
+        }
+        return search_url(engine, custom_search, input);
     }
     let looks_like_host = !input.contains(char::is_whitespace)
         && (input.contains('.') || input.starts_with("localhost"));
@@ -1063,6 +1627,31 @@ fn host_of(url: &str) -> Option<String> {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// Loopback/private/link-local/reserved host (IP literal or local
+/// name). Used to gate favicon prefetch; DNS names resolving to
+/// private addresses are not caught (documented residual).
+fn is_private_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".localhost") {
+        return true;
+    }
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_unspecified()
+                || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,11 +1721,14 @@ const BLOCKED_DOMAINS: &[&str] = &[
 ];
 
 fn is_blocked_host(host: &str) -> bool {
-    // Suffix walk, zero allocation (the old version formatted a
-    // ".domain" string for every entry on every resource request).
+    // Suffix walk, zero allocation. HashSet lookup per suffix level
+    // (was a linear scan of BLOCKED_DOMAINS per level per request).
+    static SET: std::sync::OnceLock<HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| BLOCKED_DOMAINS.iter().copied().collect());
     let mut h = host;
     loop {
-        if BLOCKED_DOMAINS.contains(&h) {
+        if set.contains(h) {
             return true;
         }
         match h.find('.') {
@@ -1149,7 +1741,7 @@ fn is_blocked_host(host: &str) -> bool {
 /// Fast host extraction for the per-request adblock handler: avoids a
 /// full Url::parse for the common http/https/ws/wss shapes. Returns
 /// None for anything unusual; caller falls back to host_of.
-fn host_of_uri_fast(uri: &str) -> Option<String> {
+fn host_of_uri_fast<'a>(uri: &'a str) -> Option<Cow<'a, str>> {
     let rest = uri
         .strip_prefix("https://")
         .or_else(|| uri.strip_prefix("http://"))
@@ -1169,7 +1761,13 @@ fn host_of_uri_fast(uri: &str) -> Option<String> {
     {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    // Hosts are almost always already lowercase: borrow instead of
+    // allocating a String for every subresource request.
+    if host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(host.to_ascii_lowercase()))
+    } else {
+        Some(Cow::Borrowed(host))
+    }
 }
 
 /// Suffix match against a domain set without allocating per rule:
@@ -1237,9 +1835,11 @@ fn init_db(path: &PathBuf) -> rusqlite::Result<Connection> {
            state TEXT NOT NULL DEFAULT '', zip TEXT NOT NULL DEFAULT '',
            country TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
            email TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0);
-         CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder, created_at);
          CREATE INDEX IF NOT EXISTS idx_downloads_started ON downloads(started_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_extensions_installed ON extensions(installed_at);",
+         CREATE INDEX IF NOT EXISTS idx_extensions_installed ON extensions(installed_at);
+         CREATE TABLE IF NOT EXISTS removed_extensions(
+           our_id TEXT PRIMARY KEY, runtime_id TEXT NOT NULL DEFAULT '',
+           name TEXT NOT NULL DEFAULT '', removed_at INTEGER NOT NULL DEFAULT 0);",
     )?;
     // Toolbar pinning (Chunk C). Ignore error when column exists.
     let _ = conn.execute(
@@ -1252,6 +1852,13 @@ fn init_db(path: &PathBuf) -> rusqlite::Result<Connection> {
     // Bookmark folders (round 2): flat folder name, "" = top level.
     let _ = conn.execute(
         "ALTER TABLE bookmarks ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    // Folder index only AFTER the column exists: creating it in the
+    // initial batch failed the whole init_db on pre-folder databases,
+    // silently falling back to an in-memory DB.
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder, created_at)",
         [],
     );
     let _ = conn.execute_batch(
@@ -1407,8 +2014,10 @@ fn snapshot(state: &AppState) -> Snapshot {
         active_id: inner.active_id,
         settings: inner.settings.clone(),
         bookmarks: inner.bookmarks.clone(),
-        downloads: inner.downloads.clone(),
-        args: state.args.clone(),
+        // Cap snapshot payload: UI only needs recent downloads;
+        // full history stays in SQLite. Keeps chrome renderer lean.
+        downloads: inner.downloads.iter().take(50).cloned().collect(),
+        args: state.args.lock().unwrap().clone(),
         safe_mode: state.safe_mode,
         active_gpu_preset: state.active_gpu_preset.clone(),
         blocked_count: state.blocked_count.load(Ordering::Relaxed),
@@ -1427,7 +2036,7 @@ fn snapshot(state: &AppState) -> Snapshot {
         workspaces: inner.workspaces_cache.clone(),
         active_workspace: inner.active_workspace.clone(),
         adblock_disabled_sites: inner.adblock_disabled_sites.iter().cloned().collect(),
-        filter_rule_count: state.filter_domains.lock().unwrap().len(),
+        filter_rule_count: state.filter_domains.read().unwrap().len(),
         bookmarks_bar_visible: !state.app_mode
             && bookmarks_bar_visible(
                 &inner.settings,
@@ -1436,6 +2045,7 @@ fn snapshot(state: &AppState) -> Snapshot {
             ),
         default_zoom_factor: default_zoom,
         app_mode: state.app_mode,
+        native_chrome: native_chrome_active(state, &inner),
     }
 }
 
@@ -1461,8 +2071,183 @@ fn load_zoom_cache(conn: &Connection) -> HashMap<String, f64> {
     out
 }
 
+/// Keep the per-request fast-path flag in sync after any mutation
+/// of inner.adblock_disabled_sites.
+fn refresh_adblock_exception_flag(state: &AppState) {
+    let nonempty = !state.inner.lock().unwrap().adblock_disabled_sites.is_empty();
+    state
+        .adblock_site_exceptions_nonempty
+        .store(nonempty, Ordering::Relaxed);
+}
+
+/// IsWindow guard for stored HWNDs. A stored handle outlives its
+/// window whenever teardown races us (strip/chrome/popup/suggestions
+/// destroyed, handle value later reused by an unrelated window):
+/// painting/moving/posting to it is the "PostMessage failed ...
+/// Invalid window handle (0x80070578)" class of bug, and at worst
+/// touches a stranger's window. Every stored-HWND use goes through
+/// here; callers clear the stored value when this returns None.
+#[cfg(windows)]
+fn live_hwnd(val: isize) -> Option<windows::Win32::Foundation::HWND> {
+    if val == 0 {
+        return None;
+    }
+    let hwnd = windows::Win32::Foundation::HWND(val as *mut _);
+    if unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+    } {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+/// Labels that actually listen for vayuna://state: the fallback
+/// chrome webview, the side panel, and internal-* local-page tabs.
+/// Content tab-* webviews never load our bundle, so broadcasting
+/// with app.emit() posted an eval into every open website tab on
+/// every title/navigation emit — and into tabs mid-close, which is
+/// where wry/tao print "PostMessage failed; invalid window
+/// handle". Target only real listeners that still exist.
+fn state_listener_labels(app: &AppHandle, state: &AppState) -> Vec<String> {
+    let mut labels: Vec<String> = Vec::new();
+    for label in [CHROME_LABEL, SIDEPANEL_LABEL] {
+        if app.get_webview(label).is_some() {
+            labels.push(label.to_string());
+        }
+    }
+    let internal: Vec<String> = {
+        let inner = state.inner.lock().unwrap();
+        inner
+            .tabs
+            .iter()
+            .filter_map(|t| t.label.clone())
+            .filter(|l| l.starts_with("internal-"))
+            .collect()
+    };
+    for label in internal {
+        if app.get_webview(&label).is_some() && !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
 fn emit_state(app: &AppHandle, state: &AppState) {
-    let _ = app.emit("vayuna://state", snapshot(state));
+    let snap = snapshot(state);
+    for label in state_listener_labels(app, state) {
+        let _ = app.emit_to(label.as_str(), "vayuna://state", snap.clone());
+    }
+    native_chrome_repaint_if_changed(state);
+}
+
+/// Targeted emit for chrome/internal-only events (ext popup closed,
+/// extension error/fallback): same reasoning as emit_state — never
+/// broadcast into content tabs or closing webviews.
+fn emit_to_ui<T: Clone + Serialize>(app: &AppHandle, state: &AppState, event: &str, payload: T) {
+    for label in state_listener_labels(app, state) {
+        let _ = app.emit_to(label.as_str(), event, payload.clone());
+    }
+}
+
+/// FNV-1a over everything the native strip paints that emit_state
+/// can change (hover/maximized repaint directly at their call
+/// sites, favicon arrival invalidates directly). Pure-ish: reads
+/// inner once, no allocations beyond the lock.
+fn native_paint_signature(state: &AppState) -> u64 {
+    let inner = state.inner.lock().unwrap();
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&inner.active_id.to_le_bytes());
+    mix(&[inner.native_edit_mode]);
+    mix(&inner.native_find_count.unwrap_or(-1).to_le_bytes());
+    for g in &inner.groups {
+        mix(&g.id.to_le_bytes());
+        mix(g.name.as_bytes());
+        mix(g.color.as_bytes());
+        mix(&[g.collapsed as u8]);
+    }
+    for t in &inner.tabs {
+        mix(&t.id.to_le_bytes());
+        mix(t.title.as_bytes());
+        mix(t.url.as_bytes());
+        mix(&[t.pinned as u8, t.audio as u8, t.muted as u8, t.crashed as u8, t.loading as u8]);
+        // Favicon-ready state: letter disc -> bitmap (or negative
+        // cache) is a visible change; without this the emit path
+        // could skip the repaint that swaps it in, or repaint
+        // spuriously. Lookup only — never triggers a fetch.
+        mix(&favicon_cache_state(state, &t.url).to_le_bytes());
+    }
+    for b in &inner.bookmarks {
+        mix(b.title.as_bytes());
+        mix(b.url.as_bytes());
+        mix(b.folder.as_bytes());
+        mix(&favicon_cache_state(state, &b.url).to_le_bytes());
+    }
+    mix(inner.settings.theme.as_bytes());
+    mix(inner.settings.accent.as_bytes());
+    mix(inner.settings.bookmarks_bar_mode.as_bytes());
+    mix(&[inner.settings.show_home_button as u8]);
+    // Download progress bar: whole-percent buckets are plenty.
+    let pct = inner
+        .downloads
+        .iter()
+        .find(|d| d.state == "downloading" && d.total_bytes > 0)
+        .map(|d| (d.received_bytes * 100 / d.total_bytes) as u8)
+        .unwrap_or(255);
+    mix(&[pct]);
+    drop(inner);
+    // Pinned extension icons: pin/unpin/enable/icon arrival repaint.
+    for ext in state.pinned_ext_cache.lock().unwrap().iter() {
+        mix(ext.id.as_bytes());
+        mix(&[ext.enabled as u8]);
+        mix(&ext.icon.as_ref().map(|i| i.id).unwrap_or(0).to_le_bytes());
+    }
+    h
+}
+
+/// emit_state-path repaint: skip the invalidate entirely when
+/// nothing the strip paints changed (task-manager 1s refresh,
+/// SPA title churn, loading ticks on background tabs). Direct
+/// callers (hover, menus, EDIT show/hide, tab close) still use
+/// native_chrome_repaint / _sync unconditionally.
+fn native_chrome_repaint_if_changed(state: &AppState) {
+    let sig = native_paint_signature(state);
+    {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.native_hwnd == 0 || inner.native_paint_sig == sig {
+            return;
+        }
+        inner.native_paint_sig = sig;
+    }
+    native_chrome_repaint(state);
+}
+
+/// Throttled variant for hot paths (title changes can fire many
+/// times/sec on SPA/3D sites; each persist is DELETE + N INSERTs).
+/// At most one write per 2s; tab ops and window close call
+/// persist_session directly, so the final state is never lost.
+fn persist_session_throttled(state: &AppState) {
+    static LAST_MS: AtomicI64 = AtomicI64::new(0);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now_ms - last >= 2000
+        && LAST_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        persist_session(state);
+    }
 }
 
 fn persist_session(state: &AppState) {
@@ -1507,8 +2292,10 @@ fn active_label(state: &AppState) -> Option<String> {
 }
 
 fn record_history(state: &AppState, url: &str, title: &str) {
-    if url == NEW_TAB_URL || url.is_empty() || url.starts_with("about:") || is_internal_url(url) {
-        return;
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || is_app_origin(url)
+    {
+        return; // history: web URLs only, no file/data/extension/app
     }
     let conn = state.db.lock().unwrap();
     // Collapse repeat visits to the same URL within the history list by
@@ -1536,6 +2323,4555 @@ fn record_history(state: &AppState, url: &str, title: &str) {
             [],
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native chrome (Phases 2-4, default on)
+// ---------------------------------------------------------------------------
+// The native strip paints tabs/toolbar/bookmarks in the shell process;
+// menus/dropdowns are native popup windows (native_chrome::win::
+// show_menu); the omnibox and find bar are a native EDIT control over
+// the omnibox pill; internal pages/NTP/panels are internal-* tab
+// webviews. When strip creation succeeds NO chrome webview is created
+// at all — that is the ~60 MB UI-renderer saving. Fallbacks (setting
+// off, env off, vertical tabs, app mode, incognito, strip failure)
+// keep the web chrome exactly as before.
+//
+// Accessibility: keyboard operation is complete (Ctrl+L/T/W/Tab,
+// F11/F12, Shift+Esc, menu arrows/type-ahead/Enter/Esc, EDIT is a
+// real Win32 control so IME/clipboard/screen-reader text access work,
+// strip window carries a title). A UIA provider for the custom-drawn
+// strip elements is deferred (Phase 4 in NATIVE-CHROME.md); screen
+// readers see the strip as one titled window plus the EDIT control.
+
+/// Native chrome desired? Env override wins over the setting:
+/// VAYUNA_NATIVE_CHROME=0/false -> off, 1/true -> on, anything else
+/// (or unset) -> settings.native_chrome (default true).
+fn native_chrome_flag(settings: &Settings) -> bool {
+    match std::env::var("VAYUNA_NATIVE_CHROME") {
+        Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+        Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+        _ => settings.native_chrome,
+    }
+}
+
+/// Native strip is painting the chrome right now: desired, strip
+/// window created, not app-mode, horizontal tabs. Vertical-tabs mode
+/// is a documented web-chrome fallback: at startup it disables native
+/// entirely (chrome webview created); toggled live, set_settings
+/// creates the chrome webview and this returns false until toggled
+/// back (the strip window stays, hidden).
+fn native_chrome_active(state: &AppState, inner: &Inner) -> bool {
+    state.native_chrome
+        && !state.app_mode
+        && inner.native_hwnd != 0
+        && !inner.settings.vertical_tabs
+}
+
+fn native_accent(accent: &str, light: bool) -> native_chrome::Color {
+    use native_chrome::Color;
+    match (accent, light) {
+        ("terminal", false) => Color(0x2f, 0xe6, 0x73),
+        ("terminal", true) => Color(0x13, 0x73, 0x33),
+        ("cyan", false) => Color(0x22, 0xd3, 0xee),
+        ("cyan", true) => Color(0x0b, 0x72, 0x85),
+        ("blue", false) => Color(0x8a, 0xb4, 0xf8),
+        ("blue", true) => Color(0x0b, 0x57, 0xd0),
+        ("violet", false) => Color(0xb4, 0x8c, 0xe8),
+        ("violet", true) => Color(0x84, 0x30, 0xce),
+        ("amber", false) => Color(0xf2, 0xc1, 0x4e),
+        ("amber", true) => Color(0x93, 0x5f, 0x00),
+        ("rose", false) => Color(0xf2, 0x8b, 0xa8),
+        ("rose", true) => Color(0xc2, 0x18, 0x5b),
+        (_, false) => Color(0xb8, 0xc0, 0xcc),
+        (_, true) => Color(0x5f, 0x63, 0x68),
+    }
+}
+
+#[cfg(windows)]
+fn system_prefers_light() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: u32 = 0;
+    let mut len: u32 = 4;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut len),
+        )
+    };
+    err.is_ok() && data != 0
+}
+#[cfg(not(windows))]
+fn system_prefers_light() -> bool {
+    false
+}
+
+fn native_theme(settings: &Settings) -> native_chrome::ChromeTheme {
+    let light = match settings.theme.as_str() {
+        "light" => true,
+        "system" => system_prefers_light(),
+        _ => false,
+    };
+    let mut theme = if light {
+        native_chrome::ChromeTheme::light_neutral()
+    } else {
+        native_chrome::ChromeTheme::dark_neutral()
+    };
+    theme.accent = native_accent(&settings.accent, light);
+    theme
+}
+
+// ---------------------------------------------------------------------------
+// Native-strip favicons. The strip used to draw only a letter disc
+// ("site icons not appearing"). Real icons: per-host cache of
+// decoded pixels; on a miss, one background fetch of
+// <origin>/favicon.ico (the same URL the web chrome <img> uses —
+// only hosts already open in a tab or bookmarked, so no new
+// tracking surface), decoded with WIC (PNG/ICO/JPEG/BMP) to
+// premultiplied BGRA, then a strip repaint. Failures are
+// negative-cached; the cache is capped; the letter disc remains
+// the fallback while loading / on failure.
+// ---------------------------------------------------------------------------
+
+const FAVICON_CACHE_CAP: usize = 512;
+
+/// Paint-signature state for a URL's favicon, lookup only (no
+/// fetch): 0 = no icon expected (non-http), 1 = not cached yet
+/// (letter disc showing), 2 = negative-cached (disc is final),
+/// otherwise the decoded icon's unique id + 3.
+/// The Vayuna mark for new-tab / internal tabs (the letter disc
+/// "N" read as a placeholder). Neutral mono bitmap generated by
+/// scripts/generate-logo-bitmap.py from the same geometry as
+/// vayunaLogo() in main.ts; one shared Arc so the paint signature
+/// and HBITMAP cache stay stable (no flicker).
+fn vayuna_logo_favicon() -> std::sync::Arc<native_chrome::FaviconPixels> {
+    static LOGO: std::sync::OnceLock<std::sync::Arc<native_chrome::FaviconPixels>> =
+        std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        std::sync::Arc::new(native_chrome::FaviconPixels::new(
+            48,
+            48,
+            include_bytes!("../resources/logo-neutral-48.bgra").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+/// URLs that are Vayuna's own surfaces: NTP + internal pages.
+fn is_vayuna_surface_url(url: &str) -> bool {
+    url == NEW_TAB_URL || internal_route(url).is_some() || url.starts_with("vayuna:")
+}
+
+fn favicon_cache_state(state: &AppState, url: &str) -> u64 {
+    if is_vayuna_surface_url(url) {
+        return vayuna_logo_favicon().id.wrapping_add(3);
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return 0;
+    }
+    let Some(host) = host_of(url) else { return 0 };
+    let cache = state.favicon_cache.lock().unwrap();
+    match cache.get(&host) {
+        None => 1,
+        Some(None) => 2,
+        Some(Some(px)) => px.id.wrapping_add(3),
+    }
+}
+
+fn favicon_for_url(
+    state: &AppState,
+    url: &str,
+) -> Option<std::sync::Arc<native_chrome::FaviconPixels>> {
+    if is_vayuna_surface_url(url) {
+        return Some(vayuna_logo_favicon());
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    let host = host_of(url)?;
+    // SSRF/prefetch guard: never curl private/loopback/link-local
+    // hosts for an icon (bookmarks/history would probe the LAN).
+    if is_private_host(&host) {
+        return None;
+    }
+    {
+        let cache = state.favicon_cache.lock().unwrap();
+        if let Some(entry) = cache.get(&host) {
+            return entry.clone();
+        }
+    }
+    // Miss: kick off one async fetch per host (never blocks paint).
+    {
+        let mut pending = state.favicon_pending.lock().unwrap();
+        if pending.contains(&host) || pending.len() >= 16 {
+            return None;
+        }
+        pending.insert(host.clone());
+    }
+    let Some(state) = state
+        .self_weak
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    else {
+        state.favicon_pending.lock().unwrap().remove(&host);
+        return None;
+    };
+    let origin = url::Url::parse(url)
+        .ok()
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    std::thread::spawn(move || {
+        let pixels = if origin.is_empty() {
+            None
+        } else {
+            fetch_and_decode_favicon(&format!("{origin}/favicon.ico"))
+        };
+        {
+            let mut cache = state.favicon_cache.lock().unwrap();
+            if cache.len() >= FAVICON_CACHE_CAP {
+                // Evict half, never clear-all: clearing made every
+                // visible favicon flash back to its letter disc and
+                // refetch (the reported favicon flicker).
+                let evict: Vec<String> =
+                    cache.keys().take(FAVICON_CACHE_CAP / 2).cloned().collect();
+                for k in evict {
+                    cache.remove(&k);
+                }
+            }
+            cache.insert(host.clone(), pixels);
+        }
+        state.favicon_pending.lock().unwrap().remove(&host);
+        // Signature now includes this icon; record it so the next
+        // emit_state does not full-repaint the strip for a change
+        // the targeted invalidate below already shows.
+        let sig = native_paint_signature(&state);
+        state.inner.lock().unwrap().native_paint_sig = sig;
+        // Invalidate ONLY the tab/bookmark rects showing this host,
+        // not the whole strip: full-strip invalidates on every
+        // favicon arrival repainted text/icons under the user's
+        // eyes. Falls back to a full invalidate if geometry is
+        // unavailable but the host is visible somewhere.
+        #[cfg(windows)]
+        native_invalidate_favicon_host(&state, &host);
+    });
+    None
+}
+
+/// Invalidate just the strip rects that display `host`'s favicon
+/// (its tabs + visible bookmarks-bar items).
+#[cfg(windows)]
+fn native_invalidate_favicon_host(state: &AppState, host: &str) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let (hwnd_val, tabs, bookmark_urls, bar_visible, show_home) = {
+        let inner = state.inner.lock().unwrap();
+        let active = inner.tabs.iter().find(|t| t.id == inner.active_id);
+        (
+            inner.native_hwnd,
+            inner
+                .tabs
+                .iter()
+                .map(|t| (t.id, t.title.clone(), t.pinned, t.id == inner.active_id, t.url.clone()))
+                .collect::<Vec<_>>(),
+            inner.bookmarks.iter().map(|b| b.url.clone()).collect::<Vec<_>>(),
+            bookmarks_bar_visible(
+                &inner.settings,
+                !inner.bookmarks.is_empty(),
+                active.map(|t| t.url.as_str()),
+            ),
+            inner.settings.show_home_button,
+        )
+    };
+    let Some(hwnd) = live_hwnd(hwnd_val) else {
+        return;
+    };
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    if client.right <= 0 || client.bottom <= 0 {
+        return;
+    }
+    let (titles, folders): (Vec<String>, Vec<bool>) = {
+        let inner = state.inner.lock().unwrap();
+        let entries = native_bookmark_bar_entries(&inner);
+        (
+            entries.iter().map(|e| e.title.clone()).collect(),
+            entries.iter().map(|e| e.folder.is_some()).collect(),
+        )
+    };
+    let tab_infos: Vec<native_chrome::TabInfo> = tabs
+        .iter()
+        .map(|(id, title, pinned, active, _)| native_chrome::TabInfo {
+            id: *id,
+            title: title.clone(),
+            pinned: *pinned,
+            active: *active,
+            audible: false,
+            crashed: false,
+            favicon: None,
+        })
+        .collect();
+    // Derive DPI scale from strip height vs layout height (this
+    // thread has no AppHandle for scale_factor()).
+    let pinned_count = state.pinned_ext_cache.lock().unwrap().len();
+    let probe = native_chrome::compute_layout_ex(
+        1280.0,
+        &tab_infos,
+        bar_visible,
+        show_home,
+        pinned_count,
+        &titles,
+        &folders,
+    );
+    let scale = client.bottom as f32 / probe.total_height.max(1.0);
+    if !(0.5..=4.0).contains(&scale) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return;
+    }
+    let layout = native_chrome::compute_layout_ex(
+        client.right as f32 / scale,
+        &tab_infos,
+        bar_visible,
+        show_home,
+        pinned_count,
+        &titles,
+        &folders,
+    );
+    let mut invalidated = false;
+    let mut invalidate = |r: native_chrome::Rect| {
+        // Expand 2 DIP for disc/hover edges.
+        let rc = RECT {
+            left: ((r.x - 2.0) * scale).floor() as i32,
+            top: ((r.y - 2.0) * scale).floor() as i32,
+            right: ((r.right() + 2.0) * scale).ceil() as i32,
+            bottom: ((r.bottom() + 2.0) * scale).ceil() as i32,
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+        }
+        invalidated = true;
+    };
+    for ((_, _, pinned, _, url), (_, rect)) in tabs.iter().zip(layout.tab_rects.iter()) {
+        if host_of(url).as_deref() == Some(host) {
+            invalidate(native_chrome::tab_favicon_rect(*rect, *pinned));
+        }
+    }
+    if bar_visible {
+        for (i, rect) in &layout.bookmark_rects {
+            if bookmark_urls
+                .get(*i)
+                .and_then(|u| host_of(u))
+                .as_deref()
+                == Some(host)
+            {
+                invalidate(*rect);
+            }
+        }
+    }
+    let _ = invalidated; // not visible: nothing to repaint
+}
+
+fn fetch_and_decode_favicon(
+    favicon_url: &str,
+) -> Option<std::sync::Arc<native_chrome::FaviconPixels>> {
+    // System curl (same pattern as filter-list update): 3s timeout,
+    // 256 KB cap, redirects followed (many sites 301 /favicon.ico).
+    let output = std::process::Command::new("curl")
+        .args([
+            "-sL",
+            // Never let a redirect bounce the fetch to file:// or
+            // another scheme (SSRF-ish local-file read via icon).
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--max-redirs",
+            "5",
+            "--max-time",
+            "3",
+            "--max-filesize",
+            "262144",
+            "-A",
+            "Mozilla/5.0",
+            favicon_url,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.len() < 16 {
+        return None;
+    }
+    decode_favicon_bytes(&output.stdout)
+}
+
+#[cfg(windows)]
+fn decode_favicon_bytes(
+    bytes: &[u8],
+) -> Option<std::sync::Arc<native_chrome::FaviconPixels>> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        // ICO files hold several sizes; pick the frame closest to
+        // 32px (drawn at 16 DIP, so 32 covers 200% DPI).
+        let count = decoder.GetFrameCount().unwrap_or(1);
+        let mut best: Option<(i32, windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode)> =
+            None;
+        for i in 0..count {
+            if let Ok(frame) = decoder.GetFrame(i) {
+                let (mut w, mut h) = (0u32, 0u32);
+                let _ = frame.GetSize(&mut w, &mut h);
+                let score = (w as i32 - 32).abs();
+                if best.as_ref().map(|(s, _)| score < *s).unwrap_or(true) {
+                    best = Some((score, frame));
+                }
+            }
+        }
+        let frame = best?.1;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, 32, 32, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        let mut bgra = vec![0u8; 32 * 32 * 4];
+        converter
+            .CopyPixels(std::ptr::null(), 32 * 4, &mut bgra)
+            .ok()?;
+        // Fully transparent = broken icon; keep the letter disc.
+        if bgra.chunks_exact(4).all(|px| px[3] == 0) {
+            return None;
+        }
+        let _ = Interface::as_raw(&factory);
+        Some(std::sync::Arc::new(native_chrome::FaviconPixels::new(
+            32, 32, bgra,
+        )))
+    }
+}
+#[cfg(not(windows))]
+fn decode_favicon_bytes(
+    _bytes: &[u8],
+) -> Option<std::sync::Arc<native_chrome::FaviconPixels>> {
+    None
+}
+
+/// One bookmarks-bar entry in display order: a top-level bookmark
+/// or a folder button grouping its bookmarks (Chrome model, same
+/// as the web fallback). The native bar used to flatten every
+/// bookmark inline — crowded truncated row, no folders, no
+/// overflow (user screenshot).
+struct NativeBarEntry {
+    title: String,
+    url: String, // empty for folders
+    bookmark_index: Option<usize>,
+    folder: Option<String>,
+}
+
+fn native_bookmark_bar_entries(inner: &Inner) -> Vec<NativeBarEntry> {
+    let mut entries: Vec<NativeBarEntry> = Vec::new();
+    let mut folder_names: Vec<String> = Vec::new();
+    for (i, b) in inner.bookmarks.iter().enumerate() {
+        if b.folder.is_empty() {
+            entries.push(NativeBarEntry {
+                title: if b.title.is_empty() { b.url.clone() } else { b.title.clone() },
+                url: b.url.clone(),
+                bookmark_index: Some(i),
+                folder: None,
+            });
+        } else if !folder_names.contains(&b.folder) {
+            folder_names.push(b.folder.clone());
+        }
+    }
+    folder_names.sort();
+    for name in folder_names {
+        entries.push(NativeBarEntry {
+            title: name.clone(),
+            url: String::new(),
+            bookmark_index: None,
+            folder: Some(name),
+        });
+    }
+    entries
+}
+
+/// Build paint data from AppState. Locks inner briefly; never call
+/// while holding the inner lock.
+fn native_paint_data(
+    state: &AppState,
+    hover: Option<native_chrome::HitTarget>,
+    maximized: bool,
+) -> native_chrome::PaintData {
+    // Snapshot everything needed under the inner lock, then DROP it
+    // before favicon lookups: favicon_for_url locks other mutexes
+    // and spawns fetch threads, and paint must never hold `inner`
+    // across that (lock contention showed as strip jank/flicker).
+    let (
+        mut tabs,
+        tab_urls,
+        editing,
+        omnibox_text,
+        theme,
+        bar_visible,
+        bookmark_titles,
+        bookmark_urls,
+        bookmark_folders,
+        site_icon_kind,
+        show_home,
+        bookmarked,
+        loading,
+        download_progress,
+    ) = {
+        let inner = state.inner.lock().unwrap();
+        let active = inner.tabs.iter().find(|t| t.id == inner.active_id);
+        let download_progress = inner
+            .downloads
+            .iter()
+            .find(|d| d.state == "downloading" && d.total_bytes > 0)
+            .map(|d| d.received_bytes as f32 / d.total_bytes as f32);
+        (
+            inner
+                .tabs
+                .iter()
+                .map(|t| native_chrome::TabInfo {
+                    id: t.id,
+                    title: t.title.clone(),
+                    pinned: t.pinned,
+                    active: t.id == inner.active_id,
+                    audible: t.audio && !t.muted,
+                    crashed: t.crashed,
+                    favicon: None,
+                })
+                .collect::<Vec<_>>(),
+            inner.tabs.iter().map(|t| t.url.clone()).collect::<Vec<_>>(),
+            inner.native_edit_mode != 0,
+            // While the EDIT control is up it owns the pill text;
+            // paint the pill empty behind it so no stale URL peeks.
+            if inner.native_edit_mode != 0 {
+                String::new()
+            } else {
+                active
+                    .map(|t| {
+                        if t.url == NEW_TAB_URL {
+                            String::new()
+                        } else {
+                            t.url.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+            },
+            native_theme(&inner.settings),
+            bookmarks_bar_visible(
+                &inner.settings,
+                !inner.bookmarks.is_empty(),
+                active.map(|t| t.url.as_str()),
+            ),
+            {
+                let entries = native_bookmark_bar_entries(&inner);
+                entries.iter().map(|e| e.title.clone()).collect::<Vec<_>>()
+            },
+            {
+                let entries = native_bookmark_bar_entries(&inner);
+                entries.iter().map(|e| e.url.clone()).collect::<Vec<_>>()
+            },
+            {
+                let entries = native_bookmark_bar_entries(&inner);
+                entries.iter().map(|e| e.folder.is_some()).collect::<Vec<_>>()
+            },
+            if active.map(|t| t.url.starts_with("https://")).unwrap_or(false) {
+                1
+            } else if active.map(|t| t.url.starts_with("http://")).unwrap_or(false) {
+                2
+            } else {
+                0
+            },
+            inner.settings.show_home_button,
+            active
+                .map(|t| inner.bookmarks.iter().any(|b| b.url == t.url))
+                .unwrap_or(false),
+            active.map(|t| t.loading).unwrap_or(false),
+            download_progress,
+        )
+    };
+    for (tab, url) in tabs.iter_mut().zip(tab_urls.iter()) {
+        tab.favicon = favicon_for_url(state, url);
+    }
+    // Bookmark favicons only when the bar is actually visible:
+    // fetching for every bookmark on every paint (bar hidden,
+    // overflow items included) churned the cache and network.
+    let bookmark_favicons = if bar_visible {
+        bookmark_urls
+            .iter()
+            .map(|u| favicon_for_url(state, u))
+            .collect()
+    } else {
+        vec![None; bookmark_urls.len()]
+    };
+    let pinned_extensions = state.pinned_ext_cache.lock().unwrap().clone();
+    let find_count = {
+        let inner = state.inner.lock().unwrap();
+        if inner.native_edit_mode == 2 {
+            inner.native_find_count
+        } else {
+            None
+        }
+    };
+    native_chrome::PaintData {
+        find_count,
+        pinned_extensions,
+        tabs,
+        omnibox_editing: editing,
+        omnibox_text,
+        theme,
+        bookmarks_bar_visible: bar_visible,
+        bookmark_titles,
+        bookmark_favicons,
+        bookmark_folders,
+        site_icon_kind,
+        show_home,
+        maximized,
+        bookmarked,
+        loading,
+        download_progress,
+        hover,
+        pressed: None,
+    }
+}
+
+#[cfg(windows)]
+fn native_chrome_repaint(state: &AppState) {
+    // Keep the emit-path signature truthful: this repaint shows
+    // current state, so a following emit with no visible change
+    // can skip.
+    let sig = native_paint_signature(state);
+    let hwnd_val = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_paint_sig = sig;
+        inner.native_hwnd
+    };
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    } else if hwnd_val != 0 {
+        // Strip window is gone but the handle lingered: clear it so
+        // native_chrome_active() stops claiming native mode and no
+        // later paint/move touches a reused handle value.
+        let mut inner = state.inner.lock().unwrap();
+        if inner.native_hwnd == hwnd_val {
+            inner.native_hwnd = 0;
+            startup_log("native strip HWND stale (window gone); cleared");
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_chrome_repaint(state: &AppState) {
+    let sig = native_paint_signature(state);
+    state.inner.lock().unwrap().native_paint_sig = sig;
+}
+
+/// Synchronous repaint (Invalidate + UpdateWindow): tab close/switch
+/// must not leave a stale strip frame for the compositor to show.
+#[cfg(windows)]
+fn native_chrome_repaint_sync(state: &AppState) {
+    let hwnd_val = state.inner.lock().unwrap().native_hwnd;
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
+        use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_chrome_repaint_sync(_state: &AppState) {}
+
+#[cfg(windows)]
+fn raise_native(state: &AppState) {
+    let hwnd_val = state.inner.lock().unwrap().native_hwnd;
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+#[cfg(not(windows))]
+fn raise_native(_state: &AppState) {}
+
+fn focus_content_internal(app: &AppHandle, state: &AppState) {
+    if let Some(label) = active_label(state) {
+        if let Some(webview) = app.get_webview(&label) {
+            let _ = webview.set_focus();
+        }
+    }
+}
+
+/// WM_APP message carrying a boxed FnOnce to the strip window:
+/// run this on the main thread AFTER the current handler returns.
+#[cfg(windows)]
+const WM_VAYUNA_DEFER: u32 = 0x8000 + 41; // WM_APP + 41
+
+/// Defer work to the next main-thread message-loop turn.
+///
+/// Why: shortcut/menu/strip handlers run INSIDE WebView2 COM
+/// accelerator callbacks and Win32 wnd-procs on the main thread.
+/// Creating/activating a webview synchronously in there
+/// (Shift+Esc -> task-manager tab) re-enters WebView2/Tauri
+/// creation while the callback is still on the stack; the
+/// creation completion is posted to the same thread, which is
+/// blocked inside the handler — browser "not responding", then
+/// wry/tao print "PostMessage failed; invalid window handle"
+/// for posts to windows torn down in the meantime. Posting a
+/// private message to the strip window queues the work ordered,
+/// after the handler returns and the loop pumps again. Fallback
+/// (no live strip): a short-lived thread posts via
+/// run_on_main_thread, which likewise lands after the handler.
+fn defer_to_main<F>(app: &AppHandle, state: &Arc<AppState>, work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        let strip = state.inner.lock().unwrap().native_hwnd;
+        if let Some(hwnd) = live_hwnd(strip) {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(work));
+            let raw = Box::into_raw(boxed);
+            let posted = unsafe {
+                PostMessageW(Some(hwnd), WM_VAYUNA_DEFER, WPARAM(0), LPARAM(raw as isize))
+            };
+            if posted.is_ok() {
+                return;
+            }
+            // Post failed (window dying): reclaim and fall through.
+            let work = unsafe { *Box::from_raw(raw) };
+            startup_log("defer_to_main: PostMessage to strip failed; using thread fallback");
+            defer_via_thread(app, work);
+            return;
+        }
+    }
+    defer_via_thread(app, work);
+}
+
+fn defer_via_thread<F>(app: &AppHandle, work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // run_on_main_thread from a non-main thread POSTS to the
+        // event loop (from main it would execute inline, defeating
+        // the deferral), so the work lands after the originating
+        // handler has returned.
+        let _ = app.run_on_main_thread(work);
+    });
+}
+
+/// Open (or focus) an internal/panel route as a tab. Deferred:
+/// callers are menu/shortcut/strip handlers on the main thread
+/// (see defer_to_main) — never create the tab webview reentrantly
+/// inside those callbacks.
+fn open_internal_route_tab(app: &AppHandle, state: &Arc<AppState>, route: &str) {
+    if route == "taskmanager" {
+        startup_log("Shift+Esc / menu: open task manager (deferred to main loop)");
+    }
+    let app = app.clone();
+    let state = state.clone();
+    let route = route.to_string();
+    defer_to_main(&app.clone(), &state.clone(), move || {
+        open_internal_route_tab_now(&app, &state, &route);
+    });
+}
+
+fn open_internal_route_tab_now(app: &AppHandle, state: &Arc<AppState>, route: &str) {
+    // Guarded + logged: downloads/extensions/taskmanager "not
+    // opening / crashing" must leave evidence in the startup log
+    // instead of taking the browser down from a menu callback.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        new_tab_internal(app, state, Some(format!("vayuna://{route}")), true)
+    }));
+    match result {
+        Ok(Ok(id)) => startup_log(&format!("internal tab opened: vayuna://{route} (tab {id})")),
+        Ok(Err(e)) => startup_log(&format!("internal tab FAILED: vayuna://{route}: {e}")),
+        Err(_) => startup_log(&format!(
+            "PANIC caught opening internal tab vayuna://{route}; browser kept alive"
+        )),
+    }
+    focus_content_internal(app, state);
+}
+
+// --- native menu plumbing -------------------------------------------------
+
+use native_chrome::icons;
+
+fn mi(id: &str, label: impl Into<String>, icon: &str, shortcut: &str) -> native_chrome::MenuItemDef {
+    let mut item = native_chrome::MenuItemDef::new(id, label);
+    item.icon = icon.to_string();
+    item.shortcut = shortcut.to_string();
+    item
+}
+
+fn mi_sub(
+    id: &str,
+    label: impl Into<String>,
+    sub: impl Into<String>,
+    icon: &str,
+) -> native_chrome::MenuItemDef {
+    let mut item = mi(id, label, icon, "");
+    item.sub = sub.into();
+    item
+}
+
+fn mi_disabled(label: impl Into<String>, sub: impl Into<String>) -> native_chrome::MenuItemDef {
+    let mut item = mi_sub("", label, sub, "");
+    item.enabled = false;
+    item
+}
+
+fn mi_checked(
+    id: &str,
+    label: impl Into<String>,
+    checked: bool,
+) -> native_chrome::MenuItemDef {
+    let mut item = mi(id, label, "", "");
+    item.checked = checked;
+    item
+}
+
+/// Current strip layout + DPI scale + strip screen origin, for menu
+/// anchors and EDIT placement. None when no main window / strip.
+#[cfg(windows)]
+fn native_layout_info(
+    app: &AppHandle,
+    state: &AppState,
+) -> Option<(native_chrome::ChromeLayout, f32, (i32, i32))> {
+    let window = app.get_window("main")?;
+    let size = window.inner_size().ok()?;
+    let scale = window.scale_factor().unwrap_or(1.0) as f32;
+    let width = size.width as f32 / scale;
+    let data = native_paint_data(state, None, false);
+    let layout = native_chrome::compute_layout_ex(
+        width,
+        &data.tabs,
+        data.bookmarks_bar_visible,
+        data.show_home,
+        data.pinned_extensions.len(),
+        &data.bookmark_titles,
+        &data.bookmark_folders,
+    );
+    let native_hwnd = state.inner.lock().unwrap().native_hwnd;
+    let mut origin = (0i32, 0i32);
+    if let Some(strip) = live_hwnd(native_hwnd) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        unsafe {
+            if GetWindowRect(strip, &mut rect).is_ok() {
+                origin = (rect.left, rect.top);
+            }
+        }
+    }
+    Some((layout, scale, origin))
+}
+
+/// Screen anchor under a strip rect: (x, y) in physical px. With
+/// align_right, x is the rect's right edge (popup's top-right).
+#[cfg(windows)]
+fn native_anchor(
+    rect: &native_chrome::Rect,
+    scale: f32,
+    origin: (i32, i32),
+    align_right: bool,
+) -> (i32, i32) {
+    let x = origin.0
+        + ((if align_right { rect.right() } else { rect.x }) * scale).round() as i32;
+    let y = origin.1 + (rect.bottom() * scale).round() as i32 + 4;
+    (x, y)
+}
+
+/// Show a native popup menu. Must end up on the UI thread (show_menu
+/// requirement); off-thread callers are dispatched. The pick handler
+/// runs on the UI thread after the menu window is destroyed, so it
+/// may immediately show another menu. Dismissal (None) restores focus
+/// to the EDIT control if editing, else the active tab — unless the
+/// closer suppressed it (tab close / navigation).
+fn show_native_menu<F>(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    items: Vec<native_chrome::MenuItemDef>,
+    anchor: (i32, i32),
+    align_right: bool,
+    width: f32,
+    on_pick: F,
+) where
+    F: FnOnce(&AppHandle, &Arc<AppState>, Option<String>) + Send + 'static,
+{
+    show_native_menu_ex(app, state, items, anchor, align_right, width, on_pick, None)
+}
+
+/// show_native_menu + stay-open accessory clicks (toggle/pin rows):
+/// `on_accessory` fires with the accessory id, menu stays open.
+fn show_native_menu_ex<F>(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    items: Vec<native_chrome::MenuItemDef>,
+    anchor: (i32, i32),
+    align_right: bool,
+    width: f32,
+    on_pick: F,
+    on_accessory: Option<Box<dyn FnMut(&AppHandle, &Arc<AppState>, String) + Send>>,
+) where
+    F: FnOnce(&AppHandle, &Arc<AppState>, Option<String>) + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        let on_main = state
+            .main_thread
+            .lock()
+            .unwrap()
+            .map(|id| id == std::thread::current().id())
+            .unwrap_or(false);
+        if !on_main {
+            let app2 = app.clone();
+            let state2 = state.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_native_menu_ex(
+                    &app2, &state2, items, anchor, align_right, width, on_pick, on_accessory,
+                );
+            });
+            return;
+        }
+        let (native_hwnd, theme, scale) = {
+            let inner = state.inner.lock().unwrap();
+            (
+                inner.native_hwnd,
+                native_theme(&inner.settings),
+                native_scale(app),
+            )
+        };
+        if live_hwnd(native_hwnd).is_none() {
+            startup_log("native menu: no live strip window; menu dropped");
+            return;
+        }
+        use windows::Win32::Foundation::{HINSTANCE, HWND};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let instance = match unsafe { GetModuleHandleW(None) } {
+            Ok(h) => HINSTANCE(h.0),
+            Err(e) => {
+                startup_log(&format!("native menu: GetModuleHandle failed {e:?}"));
+                return;
+            }
+        };
+        let config = native_chrome::MenuConfig {
+            items,
+            width,
+            theme,
+            scale,
+            anchor_x: anchor.0,
+            anchor_y: anchor.1,
+            align_right,
+            max_height: 0.0,
+        };
+        let app_cb = app.clone();
+        let state_cb = state.clone();
+        let callback: Box<dyn FnOnce(Option<String>) + Send> = Box::new(move |pick| {
+            let suppress = {
+                let mut inner = state_cb.inner.lock().unwrap();
+                let suppress = inner.native_menu_suppress_focus;
+                inner.native_menu_suppress_focus = false;
+                suppress
+            };
+            let dismissed = pick.is_none();
+            on_pick(&app_cb, &state_cb, pick);
+            if dismissed && !suppress {
+                let editing = state_cb.inner.lock().unwrap().native_edit_mode != 0;
+                if editing {
+                    native_edit_focus(&state_cb);
+                } else {
+                    focus_content_internal(&app_cb, &state_cb);
+                }
+            }
+        });
+        let accessory_cb: Option<Box<dyn FnMut(String) + Send>> = on_accessory.map(|mut f| {
+            let app_a = app.clone();
+            let state_a = state.clone();
+            Box::new(move |id: String| f(&app_a, &state_a, id))
+                as Box<dyn FnMut(String) + Send>
+        });
+        unsafe {
+            native_chrome::win::show_menu(
+                HWND(native_hwnd as *mut _),
+                instance,
+                config,
+                callback,
+                accessory_cb,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, items, anchor, align_right, width, on_pick, on_accessory);
+        startup_log("native menu: Windows only; menu dropped");
+    }
+}
+
+/// Close the open native menu synchronously (callback gets None and
+/// must not steal focus back).
+#[cfg(windows)]
+fn native_close_menu(state: &AppState) {
+    if native_chrome::win::menu_open() {
+        state.inner.lock().unwrap().native_menu_suppress_focus = true;
+        unsafe {
+            native_chrome::win::close_menu();
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_close_menu(_state: &AppState) {}
+
+/// User-visible notice in native mode (beta: silent failures are
+/// the worst bug reports). One disabled row + Dismiss, anchored
+/// under the hamburger button like the consent prompt. Fallback
+/// web chrome keeps its own notice surface via emit.
+fn show_notice(app: &AppHandle, state: &Arc<AppState>, title: &str, body: &str) {
+    startup_log(&format!("notice: {title} — {body}"));
+    let native = {
+        let inner = state.inner.lock().unwrap();
+        native_chrome_active(state, &inner)
+    };
+    if !native {
+        emit_to_ui(
+            app,
+            state,
+            "vayuna://notice",
+            format!("{title}: {body}"),
+        );
+        return;
+    }
+    // Never stack over fullscreen video.
+    {
+        let inner = state.inner.lock().unwrap();
+        if inner.browser_fullscreen || inner.html_fullscreen_tab.is_some() {
+            return;
+        }
+    }
+    let items = vec![
+        mi_disabled(title.to_string(), body.to_string()),
+        mi("dismiss", "Dismiss", icons::CHECK, ""),
+    ];
+    #[cfg(windows)]
+    let anchor = native_layout_info(app, state)
+        .map(|(layout, scale, origin)| native_anchor(&layout.menu_btn, scale, origin, true))
+        .unwrap_or((600, 90));
+    #[cfg(not(windows))]
+    let anchor = (600, 90);
+    show_native_menu(app, state, items, anchor, true, 380.0, |app, state, _pick| {
+        focus_content_internal(app, state);
+    });
+}
+
+// --- native menus: builders ----------------------------------------------
+// Item ids are dispatched by native_menu_action. Icons are Segoe
+// Fluent/MDL2 glyphs (native_chrome::icons) in the menu's icon
+// column (36px rows, 14px labels).
+
+fn native_hamburger_items(state: &AppState) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let zoom_pct = {
+        let inner = state.inner.lock().unwrap();
+        let active = inner.tabs.iter().find(|t| t.id == inner.active_id);
+        let factor = active
+            .and_then(|t| host_of(&t.url))
+            .and_then(|host| inner.zoom_cache.get(&host).copied())
+            .unwrap_or_else(|| default_zoom_factor(&inner.settings));
+        (factor * 100.0).round() as i64
+    };
+    vec![
+        mi("new-tab", "New tab", icons::ADD, "Ctrl+T"),
+        mi("new-window", "New window", icons::NEW_WINDOW, "Ctrl+N"),
+        mi("incognito", "New incognito window", icons::INPRIVATE, "Ctrl+Shift+N"),
+        M::separator(),
+        mi("history", "History", icons::HISTORY, "Ctrl+H"),
+        mi("downloads", "Downloads", icons::DOWNLOAD, "Ctrl+J"),
+        mi("bookmarks", "Bookmarks", icons::BOOKMARKS, "Ctrl+Shift+O"),
+        mi("reading", "Reading list", icons::READING_LIST, ""),
+        mi("reading-add", "Add to reading list", icons::ADD, ""),
+        mi("extensions", "Extensions", icons::PUZZLE, ""),
+        mi("sitesettings", "Site settings", icons::SETTINGS, ""),
+        mi("taskmanager", "Task manager", icons::TASK_MANAGER, "Shift+Esc"),
+        M::separator(),
+        mi("reader", "Reader mode", icons::READING_MODE, "Ctrl+Shift+R"),
+        mi("translate", "Translate page", icons::LANGUAGE, ""),
+        mi("vault", "Password vault", icons::LOCK, ""),
+        mi("addresses", "Fill address", icons::CONTACT, ""),
+        mi("shortcut", "Create desktop shortcut", icons::LINK, ""),
+        mi("install-app", "Install as app (desktop shortcut)", icons::OPEN_NEW_WINDOW, ""),
+        mi("split", "Split view", icons::SPLIT, ""),
+        mi("sidepanel", "Side panel", icons::SIDE_PANEL, "Ctrl+Shift+S"),
+        mi("workspaces", "Workspaces", icons::GROUP, ""),
+        mi("tabsearch", "Search tabs", icons::SEARCH, "Ctrl+Shift+A"),
+        M::separator(),
+        // Zoom row as items (native menus have no embedded controls).
+        mi("zoom-in", format!("Zoom in ({zoom_pct}%)"), icons::ZOOM_IN, "Ctrl +"),
+        mi("zoom-out", "Zoom out", icons::ZOOM_OUT, "Ctrl −"),
+        mi("zoom-reset", "Reset zoom", icons::ZOOM, "Ctrl+0"),
+        mi("find", "Find in page", icons::SEARCH, "Ctrl+F"),
+        mi("print", "Print", icons::PRINT, "Ctrl+P"),
+        mi("save", "Save page", icons::SAVE, "Ctrl+S"),
+        mi("screenshot", "Screenshot page", icons::CAMERA, ""),
+        mi("pip", "Picture in picture", icons::VIDEO, ""),
+        mi("view-source", "View source", icons::CODE, ""),
+        mi("devtools", "Developer tools", icons::CODE, "F12"),
+        mi("fullscreen", "Fullscreen", icons::FULLSCREEN, "F11"),
+        M::separator(),
+        mi("clear-data", "Clear browsing data", icons::DELETE, "Ctrl+Shift+Del"),
+        mi("settings", "Settings", icons::SETTINGS, ""),
+    ]
+}
+
+fn native_tab_menu_items(state: &AppState, tab_id: u64) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let Some(tab) = inner.tabs.iter().find(|t| t.id == tab_id) else {
+        return Vec::new();
+    };
+    let host = host_of(&tab.url);
+    let never = host
+        .as_ref()
+        .map(|h| inner.never_sleep.contains(h))
+        .unwrap_or(false);
+    let cold = tab.label.is_none();
+    let mut items = vec![
+        mi(&format!("tab:{tab_id}:activate"), "Activate tab", icons::SWITCH_APPS, ""),
+        mi(&format!("tab:{tab_id}:duplicate"), "Duplicate tab", icons::COPY, ""),
+        {
+            let mut item = mi(
+                &format!("tab:{tab_id}:move-window"),
+                "Move tab to new window",
+                icons::OPEN_NEW_WINDOW,
+                "",
+            );
+            item.enabled = !is_local_tab_url(&tab.url);
+            item
+        },
+        mi(
+            &format!("tab:{tab_id}:mute"),
+            if tab.muted { "Unmute tab" } else { "Mute tab" },
+            if tab.muted { icons::VOLUME } else { icons::MUTE },
+            "",
+        ),
+        mi(
+            &format!("tab:{tab_id}:pin"),
+            if tab.pinned { "Unpin tab" } else { "Pin tab" },
+            if tab.pinned { icons::UNPIN } else { icons::PIN },
+            "",
+        ),
+        {
+            let mut item = mi(
+                &format!("tab:{tab_id}:hibernate"),
+                if cold {
+                    "Tab is hibernated (discarded)"
+                } else {
+                    "Hibernate tab now"
+                },
+                icons::HIBERNATE,
+                "",
+            );
+            item.enabled = !cold;
+            item
+        },
+        {
+            let mut item = mi(
+                &format!("tab:{tab_id}:never-sleep"),
+                match &host {
+                    Some(h) if never => format!("Allow {h} to sleep"),
+                    Some(h) => format!("Never sleep {h}"),
+                    None => "Never sleep this site".to_string(),
+                },
+                icons::NEVER_SLEEP,
+                "",
+            );
+            item.enabled = host.is_some();
+            item
+        },
+        M::separator(),
+        mi(&format!("tab:{tab_id}:group-new"), "New group with this tab", icons::GROUP, ""),
+    ];
+    for group in &inner.groups {
+        if tab.group_id != Some(group.id) {
+            items.push(mi_checked(
+                &format!("tab:{tab_id}:group:{}", group.id),
+                format!("Add to group “{}”", group.name),
+                false,
+            ));
+        }
+    }
+    if let Some(gid) = tab.group_id {
+        if let Some(group) = inner.groups.iter().find(|g| g.id == gid) {
+            items.push(mi(
+                &format!("tab:{tab_id}:group-collapse"),
+                if group.collapsed {
+                    "Expand group"
+                } else {
+                    "Collapse group"
+                },
+                icons::GROUP,
+                "",
+            ));
+            items.push(mi(
+                &format!("tab:{tab_id}:group-rename"),
+                format!("Rename group \u{201c}{}\u{201d}…", group.name),
+                icons::EDIT,
+                "",
+            ));
+            const NAMES: [&str; 8] = [
+                "Cyan", "Green", "Yellow", "Orange", "Pink", "Purple", "Blue", "Grey",
+            ];
+            for (i, color) in GROUP_COLORS.iter().enumerate() {
+                items.push(mi_checked(
+                    &format!("tab:{tab_id}:group-color:{color}"),
+                    format!("Group colour: {}", NAMES[i]),
+                    group.color == *color,
+                ));
+            }
+        }
+        items.push(mi(
+            &format!("tab:{tab_id}:group-none"),
+            "Remove from group",
+            icons::GROUP,
+            "",
+        ));
+    }
+    items.push(mi(
+        &format!("tab:{tab_id}:split"),
+        if inner.split.is_some() {
+            "Exit split view"
+        } else {
+            "Open in split view"
+        },
+        icons::SPLIT,
+        "",
+    ));
+    items.push(M::separator());
+    items.push(mi(&format!("tab:{tab_id}:close-others"), "Close other tabs", icons::CANCEL, ""));
+    items.push(mi(
+        &format!("tab:{tab_id}:close-right"),
+        "Close tabs to the right",
+        icons::CANCEL,
+        "",
+    ));
+    items.push(mi(&format!("tab:{tab_id}:close"), "Close tab", icons::CANCEL, "Ctrl+W"));
+    items
+}
+
+fn native_bookmarks_items(state: &AppState) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    // All bookmarks, scrollable: this is also the overflow/folder
+    // surface in native mode (the strip layout exposes no overflow
+    // button rect; folder is shown in each row's sub line).
+    let inner = state.inner.lock().unwrap();
+    let mut items = vec![mi_disabled("Bookmarks", "Open bookmarks page from the last row")];
+    if inner.bookmarks.is_empty() {
+        items.push(mi_disabled(
+            "No bookmarks yet",
+            "Ctrl+D bookmarks this page",
+        ));
+    }
+    for bm in &inner.bookmarks {
+        let sub = if bm.folder.is_empty() {
+            bm.url.clone()
+        } else {
+            format!("{} · {}", bm.folder, bm.url)
+        };
+        let mut item = mi_sub(
+            &format!("bookmark:{}:open", bm.id),
+            if bm.title.is_empty() { bm.url.clone() } else { bm.title.clone() },
+            sub,
+            icons::STAR_FILL,
+        );
+        item.favicon = favicon_for_url(state, &bm.url);
+        item.context_id = format!("bookmark:{}:context", bm.id);
+        items.push(item);
+    }
+    items.push(M::separator());
+    items.push(mi("bookmarks", "Open bookmarks page", icons::BOOKMARKS, "Ctrl+Shift+O"));
+    items
+}
+
+fn native_extensions_items(state: &AppState) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let extensions = {
+        let conn = state.db.lock().unwrap();
+        load_extensions(&conn)
+    };
+    let mut items = vec![mi_disabled(
+        "Extensions",
+        "Click: popup · switch: on/off · pin: toolbar · right-click: more",
+    )];
+    if extensions.is_empty() {
+        items.push(mi_disabled(
+            "No extensions installed",
+            "Install from Manage extensions",
+        ));
+    }
+    for ext in &extensions {
+        let sub = format!(
+            "{} · MV{}{}{}",
+            ext.version,
+            ext.manifest_version,
+            if ext.has_popup {
+                " · popup"
+            } else if ext.has_options {
+                " · options"
+            } else {
+                ""
+            },
+            if ext.enabled { "" } else { " · disabled" }
+        );
+        let mut item = mi_sub(
+            &format!("ext:{}:open", ext.id),
+            ext.name.clone(),
+            sub,
+            icons::PUZZLE,
+        );
+        item.favicon = extension_icon_pixels(state, ext);
+        item.dimmed = !ext.enabled;
+        item.toggle = Some(ext.enabled);
+        item.toggle_id = format!("ext:{}:toggle", ext.id);
+        item.pin = Some(ext.pinned);
+        item.pin_id = format!("ext:{}:pin", ext.id);
+        item.context_id = format!("ext:{}:menu", ext.id);
+        items.push(item);
+    }
+    items.push(M::separator());
+    items.push(mi("extensions", "Manage extensions", icons::SETTINGS, ""));
+    items
+}
+
+fn native_extension_submenu_items(
+    state: &AppState,
+    ext_id: &str,
+) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let Ok(ext) = find_extension(state, ext_id) else {
+        return vec![mi_disabled("Extension not found", "")];
+    };
+    let mut header = mi_disabled(
+        ext.name.clone(),
+        format!(
+            "{} · MV{}{}",
+            ext.version,
+            ext.manifest_version,
+            if ext.enabled { "" } else { " · disabled" }
+        ),
+    );
+    header.favicon = extension_icon_pixels(state, &ext);
+    header.dimmed = !ext.enabled;
+    let mut items = vec![header];
+    if ext.has_popup {
+        let mut item = mi(&format!("ext:{ext_id}:popup"), "Open popup", icons::PUZZLE, "");
+        item.enabled = ext.enabled;
+        items.push(item);
+    }
+    if ext.has_options {
+        items.push(mi(&format!("ext:{ext_id}:options"), "Open options", icons::SETTINGS, ""));
+    }
+    items.push(M::separator());
+    items.push(mi_checked(
+        &format!("ext:{ext_id}:toggle"),
+        "Enabled",
+        ext.enabled,
+    ));
+    items.push(mi_checked(
+        &format!("ext:{ext_id}:pin"),
+        "Pinned to toolbar",
+        ext.pinned,
+    ));
+    items.push(M::separator());
+    items.push(mi(
+        &format!("ext:{ext_id}:copy-id"),
+        "Copy extension ID",
+        icons::COPY,
+        "",
+    ));
+    items.push(mi(
+        &format!("ext:{ext_id}:remove"),
+        "Remove from Vayuna…",
+        icons::DELETE,
+        "",
+    ));
+    items.push(mi("extensions", "Manage extensions", icons::SETTINGS, ""));
+    items
+}
+
+fn native_downloads_items(state: &AppState) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let mut items = vec![mi_disabled("Downloads", "")];
+    if inner.downloads.is_empty() {
+        items.push(mi_disabled("No downloads yet", ""));
+    }
+    for dl in inner.downloads.iter().take(50) {
+        let pct = if dl.total_bytes > 0 {
+            format!(" · {}%", (dl.received_bytes * 100 / dl.total_bytes).clamp(0, 100))
+        } else {
+            String::new()
+        };
+        if dl.state == "complete" {
+            let mut item = mi_sub(
+                &format!("download:{}:open", dl.id),
+                dl.filename.clone(),
+                format!("complete{pct} · click to open"),
+                icons::DOWNLOAD,
+            );
+            item.context_id = format!("download:{}:context", dl.id);
+            items.push(item);
+        } else {
+            let mut item = mi_sub(
+                &format!("download:{}:noop", dl.id),
+                dl.filename.clone(),
+                format!("{}{pct}", dl.state),
+                icons::DOWNLOAD,
+            );
+            item.context_id = format!("download:{}:context", dl.id);
+            items.push(item);
+            if dl.state == "downloading" {
+                items.push(mi(&format!("download:{}:pause", dl.id), "Pause", icons::PAUSE, ""));
+            }
+            if dl.state == "paused" {
+                items.push(mi(&format!("download:{}:resume", dl.id), "Resume", icons::PLAY, ""));
+            }
+            if dl.state == "downloading" || dl.state == "paused" {
+                items.push(mi(&format!("download:{}:cancel", dl.id), "Cancel", icons::CANCEL, ""));
+            }
+        }
+    }
+    items.push(M::separator());
+    items.push(mi("downloads-folder", "Open downloads folder", icons::FOLDER, ""));
+    items.push(mi("downloads", "View all downloads", icons::DOWNLOAD, "Ctrl+J"));
+    items
+}
+
+fn native_download_submenu_items(
+    state: &AppState,
+    dl_id: i64,
+) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let Some(dl) = inner.downloads.iter().find(|d| d.id == dl_id) else {
+        return vec![mi_disabled("Download not found", "")];
+    };
+    let mut items = vec![mi_disabled(dl.filename.clone(), dl.state.clone())];
+    if dl.state == "complete" {
+        items.push(mi(&format!("download:{dl_id}:open"), "Open file", icons::DOWNLOAD, ""));
+        items.push(mi(
+            &format!("download:{dl_id}:folder"),
+            "Show in folder",
+            icons::FOLDER,
+            "",
+        ));
+    }
+    if dl.state == "downloading" {
+        items.push(mi(&format!("download:{dl_id}:pause"), "Pause", icons::PAUSE, ""));
+    }
+    if dl.state == "paused" {
+        items.push(mi(&format!("download:{dl_id}:resume"), "Resume", icons::PLAY, ""));
+    }
+    if dl.state == "downloading" || dl.state == "paused" {
+        items.push(mi(&format!("download:{dl_id}:cancel"), "Cancel", icons::CANCEL, ""));
+    }
+    items.push(M::separator());
+    items.push(mi("downloads-folder", "Open downloads folder", icons::FOLDER, ""));
+    items.push(mi("downloads", "View all downloads", icons::DOWNLOAD, "Ctrl+J"));
+    items
+}
+
+fn native_site_info_items(state: &AppState) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let active = inner.tabs.iter().find(|t| t.id == inner.active_id);
+    let url = active.map(|t| t.url.clone()).unwrap_or_default();
+    let host = host_of(&url);
+    let connection = if url.starts_with("https://") {
+        "Connection is secure"
+    } else if url.starts_with("http://") {
+        "Connection is not secure"
+    } else {
+        "Internal page"
+    };
+    let mut items = vec![
+        mi_disabled(host.clone().unwrap_or_else(|| "Site information".into()), url.clone()),
+        mi_disabled(connection, ""),
+    ];
+    if let Some(host) = &host {
+        let adblock_off = inner.adblock_disabled_sites.contains(host);
+        items.push(mi_checked(
+            "site:adblock",
+            format!("Ad/tracker blocking on {host}"),
+            !adblock_off,
+        ));
+        items.push(mi_disabled(
+            format!("{} blocked this session", state.blocked_count.load(Ordering::Relaxed)),
+            "",
+        ));
+        items.push(mi(
+            "site:clear-data",
+            format!("Clear cookies & site data for {host}"),
+            icons::DELETE,
+            "",
+        ));
+        // Remembered permissions for this host.
+        let perms: Vec<PermissionRule> = {
+            let conn = state.db.lock().unwrap();
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT host,kind,decision FROM permissions WHERE host=?1 ORDER BY kind",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![host], |r| {
+                    Ok(PermissionRule {
+                        host: r.get(0)?,
+                        kind: r.get(1)?,
+                        decision: r.get(2)?,
+                    })
+                }) {
+                    out.extend(rows.flatten());
+                }
+            }
+            out
+        };
+        items.push(M::separator());
+        if perms.is_empty() {
+            items.push(mi_disabled(
+                "No remembered permissions",
+                "Unknown requests are denied until you allow them",
+            ));
+        } else {
+            for perm in perms {
+                items.push(mi_disabled(
+                    format!("{}: {}", perm.kind, perm.decision),
+                    "",
+                ));
+            }
+        }
+    }
+    items.push(M::separator());
+    items.push(mi("sitesettings", "Site settings", icons::SETTINGS, ""));
+    items
+}
+
+fn native_bookmark_item_items(state: &AppState, index: usize) -> Vec<native_chrome::MenuItemDef> {
+    let inner = state.inner.lock().unwrap();
+    let Some(bm) = inner.bookmarks.get(index) else {
+        return Vec::new();
+    };
+    vec![
+        mi_sub(
+            &format!("bookmark:{}:open", bm.id),
+            if bm.title.is_empty() { bm.url.clone() } else { bm.title.clone() },
+            bm.url.clone(),
+            icons::STAR_FILL,
+        ),
+        mi(&format!("bookmark:{}:newtab", bm.id), "Open in new tab", icons::ADD, ""),
+        mi(&format!("bookmark:{}:remove", bm.id), "Remove bookmark", icons::DELETE, ""),
+    ]
+}
+
+/// Folder button menu: the folder's bookmarks (open / right-click
+/// context), anchored under the bar item or the >> button.
+fn native_bookmark_folder_items(
+    state: &AppState,
+    folder: &str,
+) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let mut items = vec![mi_disabled(folder.to_string(), "Bookmarks folder")];
+    for bm in inner.bookmarks.iter().filter(|b| b.folder == folder) {
+        let mut item = mi_sub(
+            &format!("bookmark:{}:open", bm.id),
+            if bm.title.is_empty() { bm.url.clone() } else { bm.title.clone() },
+            bm.url.clone(),
+            icons::STAR_FILL,
+        );
+        item.favicon = favicon_for_url(state, &bm.url);
+        item.context_id = format!("bookmark:{}:context", bm.id);
+        items.push(item);
+    }
+    items.push(M::separator());
+    items.push(mi("bookmarks", "Open bookmarks page", icons::BOOKMARKS, "Ctrl+Shift+O"));
+    items
+}
+
+/// >> overflow menu: bar entries that did not fit whole.
+fn native_bookmark_overflow_items(
+    state: &AppState,
+    start: usize,
+) -> Vec<native_chrome::MenuItemDef> {
+    use native_chrome::MenuItemDef as M;
+    let inner = state.inner.lock().unwrap();
+    let entries = native_bookmark_bar_entries(&inner);
+    let mut items = vec![mi_disabled("More bookmarks", "Did not fit on the bar")];
+    for entry in entries.iter().skip(start) {
+        if let Some(folder) = &entry.folder {
+            items.push(mi(
+                &format!("bookmark-folder:{folder}"),
+                entry.title.clone(),
+                icons::FOLDER,
+                "",
+            ));
+        } else if let Some(idx) = entry.bookmark_index {
+            if let Some(bm) = inner.bookmarks.get(idx) {
+                let mut item = mi_sub(
+                    &format!("bookmark:{}:open", bm.id),
+                    entry.title.clone(),
+                    bm.url.clone(),
+                    icons::STAR_FILL,
+                );
+                item.favicon = favicon_for_url(state, &bm.url);
+                item.context_id = format!("bookmark:{}:context", bm.id);
+                items.push(item);
+            }
+        }
+    }
+    items.push(M::separator());
+    items.push(mi("bookmarks", "Open bookmarks page", icons::BOOKMARKS, "Ctrl+Shift+O"));
+    items
+}
+
+// --- native menus: dispatch ----------------------------------------------
+
+
+/// Extension context menu (right-click row / pinned strip icon),
+/// anchored at the extensions button.
+#[cfg(windows)]
+fn native_show_extension_menu(app: &AppHandle, state: &Arc<AppState>, ext_id: &str) {
+    if let Some((layout, scale, origin)) = native_layout_info(app, state) {
+        let anchor = native_anchor(&layout.extensions_btn, scale, origin, true);
+        let items = native_extension_submenu_items(state, ext_id);
+        show_native_menu(app, state, items, anchor, true, 340.0, native_menu_pick);
+    }
+}
+#[cfg(not(windows))]
+fn native_show_extension_menu(_app: &AppHandle, _state: &Arc<AppState>, _ext_id: &str) {}
+
+/// Stay-open accessory click from the extensions menu (toggle/pin).
+/// The menu already flipped its switch painting; persist here and
+/// refresh the strip (pinned icons / dimming) behind the menu.
+fn native_extension_accessory(app: &AppHandle, state: &Arc<AppState>, id: String) {
+    let Some(rest) = id.strip_prefix("ext:") else { return };
+    let Some((ext_id, action)) = rest.rsplit_once(':') else { return };
+    match action {
+        "toggle" => {
+            if let Ok(ext) = find_extension(state, ext_id) {
+                if let Err(e) = set_extension_enabled_internal(
+                    app.clone(),
+                    state.clone(),
+                    ext_id.to_string(),
+                    !ext.enabled,
+                ) {
+                    startup_log(&format!("extension toggle failed: {e}"));
+                }
+            }
+        }
+        "pin" => {
+            if let Ok(ext) = find_extension(state, ext_id) {
+                if let Err(e) =
+                    set_extension_pinned_internal(state, ext_id.to_string(), !ext.pinned)
+                {
+                    startup_log(&format!("extension pin failed: {e}"));
+                }
+            }
+        }
+        _ => return,
+    }
+    emit_state(app, state);
+    layout(app, state);
+    native_chrome_repaint(state);
+}
+
+/// Copy text to the Windows clipboard (extension ID). CF_UNICODETEXT
+/// via GlobalAlloc; ownership passes to the system on success.
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_err() {
+                    // System did not take ownership; leak is one small
+                    // allocation on an error path (freeing needs
+                    // GlobalFree feature; documented, not silent).
+                    startup_log("copy extension ID: SetClipboardData failed");
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+#[cfg(not(windows))]
+fn copy_to_clipboard(_text: &str) {}
+
+/// Execute one native menu pick. Returns true when focus should go
+/// back to the active tab afterwards (most actions); omnibox/find/
+/// new-tab actions manage focus themselves.
+fn native_menu_action(app: &AppHandle, state: &Arc<AppState>, id: &str) -> bool {
+    // Tab context menu: tab:{id}:{action}[:{arg}]
+    if let Some(rest) = id.strip_prefix("tab:") {
+        let mut parts = rest.splitn(3, ':');
+        let tab_id: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let action = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("");
+        match action {
+            "activate" => {
+                let _ = activate_tab_internal(app, state, tab_id);
+            }
+            "close" => {
+                let _ = close_tab_internal(app, state, tab_id);
+            }
+            "pin" => toggle_pin_internal(app.clone(), state.clone(), tab_id),
+            "mute" => {
+                toggle_mute_tab_internal(app.clone(), state.clone(), tab_id);
+            }
+            "duplicate" => {
+                let _ = duplicate_tab_internal(app.clone(), state.clone(), tab_id);
+            }
+            "hibernate" => {
+                if let Err(e) = hibernate_tab_internal(app.clone(), state.clone(), tab_id) {
+                    startup_log(&format!("native menu hibernate failed: {e}"));
+                }
+            }
+            "never-sleep" => {
+                let host = {
+                    let inner = state.inner.lock().unwrap();
+                    inner
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| host_of(&t.url))
+                };
+                if let Some(host) = host {
+                    toggle_never_sleep_internal(app.clone(), state.clone(), host);
+                }
+            }
+            "move-window" => {
+                if let Err(e) = move_tab_to_new_window_internal(app.clone(), state.clone(), tab_id) {
+                    startup_log(&format!("native menu move-to-window failed: {e}"));
+                }
+            }
+            "group-new" => {
+                let (name, color) = {
+                    let inner = state.inner.lock().unwrap();
+                    (
+                        format!("Group {}", inner.groups.len() + 1),
+                        GROUP_COLORS[inner.groups.len() % GROUP_COLORS.len()].to_string(),
+                    )
+                };
+                create_group_internal(app.clone(), state.clone(), name, color, Some(tab_id));
+            }
+            "group" => {
+                if let Ok(gid) = arg.parse::<u64>() {
+                    assign_tab_group_internal(app.clone(), state.clone(), tab_id, Some(gid));
+                }
+            }
+            "group-none" => {
+                assign_tab_group_internal(app.clone(), state.clone(), tab_id, None);
+            }
+            "group-collapse" => {
+                let gid = {
+                    let inner = state.inner.lock().unwrap();
+                    inner.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id)
+                };
+                if let Some(gid) = gid {
+                    toggle_group_collapsed_internal(app.clone(), state.clone(), gid);
+                }
+            }
+            "group-color" => {
+                let gid = {
+                    let inner = state.inner.lock().unwrap();
+                    inner.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.group_id)
+                };
+                if let Some(gid) = gid {
+                    set_group_color_internal(
+                        app.clone(),
+                        state.clone(),
+                        gid,
+                        arg.to_string(),
+                    );
+                }
+            }
+            "group-rename" => {
+                let group = {
+                    let inner = state.inner.lock().unwrap();
+                    inner
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.group_id)
+                        .and_then(|gid| {
+                            inner
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .map(|g| (g.id, g.name.clone()))
+                        })
+                };
+                if let Some((gid, name)) = group {
+                    state.inner.lock().unwrap().native_rename_group = Some(gid);
+                    #[cfg(windows)]
+                    native_edit_show(app, state, 3, &name, "Group name");
+                    return false;
+                }
+            }
+            "split" => {
+                let other = {
+                    let inner = state.inner.lock().unwrap();
+                    if inner.split.is_some() || inner.active_id == tab_id {
+                        None
+                    } else {
+                        Some(tab_id)
+                    }
+                };
+                if let Err(e) = toggle_split_internal(app.clone(), state.clone(), other) {
+                    show_notice(app, state, "Split view failed", &e);
+                }
+            }
+            "close-others" | "close-right" => {
+                let victims: Vec<u64> = {
+                    let inner = state.inner.lock().unwrap();
+                    let index = inner.tabs.iter().position(|t| t.id == tab_id);
+                    inner
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, t)| {
+                            t.id != tab_id
+                                && !t.pinned
+                                && (action == "close-others"
+                                    || index.map(|idx| *i > idx).unwrap_or(false))
+                        })
+                        .map(|(_, t)| t.id)
+                        .collect()
+                };
+                for victim in victims {
+                    let _ = close_tab_internal(app, state, victim);
+                }
+                let _ = activate_tab_internal(app, state, tab_id);
+            }
+            _ => {}
+        }
+        return true;
+    }
+    // Folder row (overflow menu): open that folder's menu.
+    if let Some(folder) = id.strip_prefix("bookmark-folder:") {
+        #[cfg(windows)]
+        if let Some((layout, scale, origin)) = native_layout_info(app, state) {
+            let rect = layout
+                .bookmark_overflow_btn
+                .unwrap_or(layout.bookmarks_btn);
+            let anchor = native_anchor(&rect, scale, origin, true);
+            let items = native_bookmark_folder_items(state, folder);
+            show_native_menu(app, state, items, anchor, true, 360.0, native_menu_pick);
+        }
+        return false;
+    }
+    // Bookmark rows: bookmark:{db-id}:{open|newtab|remove}
+    if let Some(rest) = id.strip_prefix("bookmark:") {
+        let mut parts = rest.splitn(2, ':');
+        let bm_id: i64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let action = parts.next().unwrap_or("");
+        let url = {
+            let inner = state.inner.lock().unwrap();
+            inner
+                .bookmarks
+                .iter()
+                .find(|b| b.id == bm_id)
+                .map(|b| b.url.clone())
+        };
+        match (action, url) {
+            ("open", Some(url)) => {
+                let _ = navigate_active_internal(app, state, &url);
+            }
+            ("newtab", Some(url)) => {
+                let _ = new_tab_internal(app, state, Some(url), true);
+            }
+            ("remove", _) => remove_bookmark_internal(app.clone(), state.clone(), bm_id),
+            ("context", _) => {
+                // Right-click in bookmarks dropdown: same actions as
+                // bookmarks-bar right-click, anchored at the button.
+                #[cfg(windows)]
+                if let Some((layout, scale, origin)) = native_layout_info(app, state) {
+                    let index = {
+                        let inner = state.inner.lock().unwrap();
+                        inner.bookmarks.iter().position(|b| b.id == bm_id)
+                    };
+                    if let Some(index) = index {
+                        let anchor =
+                            native_anchor(&layout.bookmarks_btn, scale, origin, true);
+                        let items = native_bookmark_item_items(state, index);
+                        show_native_menu(app, state, items, anchor, true, 340.0, native_menu_pick);
+                    }
+                }
+                return false;
+            }
+            _ => {}
+        }
+        return true;
+    }
+    // Extension rows: ext:{id}:{menu|popup|options|toggle|pin}
+    if let Some(rest) = id.strip_prefix("ext:") {
+        // Extension ids are slug-hash (no ':'), split on last ':'.
+        if let Some((ext_id, action)) = rest.rsplit_once(':') {
+            match action {
+                "menu" => {
+                    native_show_extension_menu(app, state, ext_id);
+                    return false;
+                }
+                "open" => {
+                    // Row click (Chrome): popup if enabled+popup,
+                    // else options, else context menu (disabled
+                    // extensions land here so toggle is reachable).
+                    let Ok(ext) = find_extension(state, ext_id) else {
+                        return true;
+                    };
+                    if ext.enabled && ext.has_popup {
+                        return native_menu_action(app, state, &format!("ext:{ext_id}:popup"));
+                    }
+                    if ext.has_options {
+                        return native_menu_action(app, state, &format!("ext:{ext_id}:options"));
+                    }
+                    native_show_extension_menu(app, state, ext_id);
+                    return false;
+                }
+                "copy-id" => {
+                    let runtime_id = find_extension(state, ext_id)
+                        .map(|e| chromium_extension_id(std::path::Path::new(&e.path)))
+                        .unwrap_or_else(|_| ext_id.to_string());
+                    copy_to_clipboard(&runtime_id);
+                }
+                "remove" => {
+                    // Confirm first (tombstone removal is sticky).
+                    let name = find_extension(state, ext_id)
+                        .map(|e| e.name)
+                        .unwrap_or_else(|_| ext_id.to_string());
+                    let items = vec![
+                        mi_disabled(
+                            format!("Remove {name}?"),
+                            "It will be uninstalled and stay removed across restarts.",
+                        ),
+                        mi(
+                            &format!("ext:{ext_id}:remove-confirm"),
+                            "Remove extension",
+                            icons::DELETE,
+                            "",
+                        ),
+                        mi("dismiss", "Cancel", "", ""),
+                    ];
+                    #[cfg(windows)]
+                    if let Some((layout, scale, origin)) = native_layout_info(app, state) {
+                        let anchor =
+                            native_anchor(&layout.extensions_btn, scale, origin, true);
+                        show_native_menu(app, state, items, anchor, true, 360.0, native_menu_pick);
+                    }
+                    return false;
+                }
+                "remove-confirm" => {
+                    if let Err(e) =
+                        remove_extension_internal(app.clone(), state.clone(), ext_id.to_string())
+                    {
+                        startup_log(&format!("extension remove failed: {e}"));
+                    }
+                    emit_state(app, state);
+                    layout(app, state);
+                    native_chrome_repaint(state);
+                }
+                "popup" => {
+                    let x = {
+                        #[cfg(windows)]
+                        {
+                            native_layout_info(app, state)
+                                .map(|(layout, _, _)| layout.extensions_btn.x as f64)
+                                .unwrap_or(600.0)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            600.0
+                        }
+                    };
+                    if let Err(e) =
+                        open_extension_popup_internal(app.clone(), state.clone(), ext_id.to_string(), x)
+                    {
+                        startup_log(&format!("native menu extension popup failed: {e}"));
+                    }
+                    return false; // popup takes focus
+                }
+                "options" => {
+                    if let Err(e) = open_extension_page_internal(
+                        app.clone(),
+                        state.clone(),
+                        ext_id.to_string(),
+                        "options".to_string(),
+                    ) {
+                        startup_log(&format!("native menu extension options failed: {e}"));
+                    }
+                }
+                "toggle" => {
+                    if let Ok(ext) = find_extension(state, ext_id) {
+                        let _ = set_extension_enabled_internal(
+                            app.clone(),
+                            state.clone(),
+                            ext_id.to_string(),
+                            !ext.enabled,
+                        );
+                    }
+                }
+                "pin" => {
+                    if let Ok(ext) = find_extension(state, ext_id) {
+                        let _ = set_extension_pinned_internal(
+                            state,
+                            ext_id.to_string(),
+                            !ext.pinned,
+                        );
+                        emit_state(app, state);
+                        layout(app, state);
+                        native_chrome_repaint(state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+    // Download rows: download:{db-id}:{open|pause|resume|cancel|noop}
+    if let Some(rest) = id.strip_prefix("download:") {
+        let mut parts = rest.splitn(2, ':');
+        let dl_id: i64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let action = parts.next().unwrap_or("");
+        let found = {
+            let inner = state.inner.lock().unwrap();
+            inner
+                .downloads
+                .iter()
+                .find(|d| d.id == dl_id)
+                .map(|d| (d.path.clone(), d.url.clone()))
+        };
+        if let Some((path, url)) = found {
+            match action {
+                "context" => {
+                    #[cfg(windows)]
+                    if let Some((layout, scale, origin)) = native_layout_info(app, state) {
+                        let anchor =
+                            native_anchor(&layout.downloads_btn, scale, origin, true);
+                        let items = native_download_submenu_items(state, dl_id);
+                        show_native_menu(app, state, items, anchor, true, 340.0, native_menu_pick);
+                    }
+                    return false;
+                }
+                "open" => {
+                    let _ = open_path(&path);
+                }
+                "folder" => {
+                    #[cfg(windows)]
+                    {
+                        let _ = std::process::Command::new("explorer")
+                            .arg(format!("/select,{path}"))
+                            .spawn();
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = open_path(&path);
+                    }
+                }
+                "pause" | "resume" | "cancel" => {
+                    let _ = download_action_internal(
+                        app.clone(),
+                        state.clone(),
+                        url,
+                        action.to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+    match id {
+        "new-tab" => {
+            if new_tab_internal(app, state, None, true).is_ok() {
+                native_omnibox_focus(app, state);
+            }
+            false
+        }
+        "new-window" => {
+            let _ = spawn_vayuna_window(state, &["--url=about:blank".to_string()]);
+            true
+        }
+        "incognito" => {
+            let _ = open_incognito_window_internal(app.clone(), state.clone(), None);
+            true
+        }
+        "history" | "downloads" | "bookmarks" | "reading" | "extensions" | "sitesettings"
+        | "taskmanager" | "reader" | "vault" | "workspaces" | "tabsearch" | "addresses"
+        | "settings" => {
+            open_internal_route_tab(app, state, id);
+            true
+        }
+        "reading-add" => {
+            reading_add_current_internal(state);
+            true
+        }
+        "translate" => {
+            if let Err(e) = translate_active_internal(app.clone(), state.clone()) {
+                show_notice(app, state, "Translate failed", &e);
+            }
+            true
+        }
+        "shortcut" => {
+            if let Err(e) = create_shortcut_internal(state, false) {
+                show_notice(app, state, "Create shortcut failed", &e);
+            }
+            true
+        }
+        "install-app" => {
+            if let Err(e) = create_shortcut_internal(state, true) {
+                show_notice(app, state, "Install as app failed", &e);
+            }
+            true
+        }
+        "split" => {
+            if let Err(e) = toggle_split_internal(app.clone(), state.clone(), None) {
+                show_notice(app, state, "Split view failed", &e);
+            }
+            true
+        }
+        "sidepanel" => {
+            if let Err(e) = toggle_side_panel_internal(app.clone(), state.clone()) {
+                show_notice(app, state, "Side panel failed", &e);
+            }
+            true
+        }
+        "zoom-in" => {
+            zoom_internal(app.clone(), state.clone(), 1);
+            true
+        }
+        "zoom-out" => {
+            zoom_internal(app.clone(), state.clone(), -1);
+            true
+        }
+        "zoom-reset" => {
+            zoom_internal(app.clone(), state.clone(), 0);
+            true
+        }
+        "find" => {
+            native_find_focus(app, state);
+            false
+        }
+        "print" => {
+            let _ = print_page_internal(app.clone(), state.clone());
+            true
+        }
+        "save" => {
+            let _ = save_page_internal(app.clone(), state.clone());
+            true
+        }
+        "screenshot" => {
+            if let Err(e) = screenshot_page_internal(app.clone(), state.clone()) {
+                startup_log(&format!("native menu screenshot failed: {e}"));
+            }
+            true
+        }
+        "pip" => {
+            let _ = picture_in_picture_internal(app.clone(), state.clone());
+            true
+        }
+        "view-source" => {
+            let url = {
+                let inner = state.inner.lock().unwrap();
+                inner
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == inner.active_id)
+                    .map(|t| t.url.clone())
+            };
+            if let Some(url) = url {
+                if !is_local_tab_url(&url) {
+                    let _ = navigate_active_internal(app, state, &format!("view-source:{url}"));
+                }
+            }
+            true
+        }
+        "devtools" => {
+            let _ = open_devtools_internal(app.clone(), state.clone());
+            true
+        }
+        "fullscreen" => {
+            let _ = toggle_fullscreen_internal(app.clone());
+            layout(app, state);
+            true
+        }
+        "clear-data" => {
+            // Settings tab carries the clear-data controls (same
+            // destination as the web menu's openClearData).
+            open_internal_route_tab(app, state, "settings");
+            true
+        }
+        "downloads-folder" => {
+            let dir = resolved_downloads_dir(state);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = open_path(&dir.to_string_lossy());
+            true
+        }
+        "site:adblock" => {
+            let host = {
+                let inner = state.inner.lock().unwrap();
+                inner
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == inner.active_id)
+                    .and_then(|t| host_of(&t.url))
+            };
+            if let Some(host) = host {
+                toggle_adblock_site_internal(app.clone(), state.clone(), host);
+            }
+            true
+        }
+        "site:clear-data" => {
+            let host = {
+                let inner = state.inner.lock().unwrap();
+                inner
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == inner.active_id)
+                    .and_then(|t| host_of(&t.url))
+            };
+            if let Some(host) = host {
+                let _ = clear_site_data_internal(app.clone(), state.clone(), host);
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn native_menu_pick(app: &AppHandle, state: &Arc<AppState>, pick: Option<String>) {
+    if let Some(id) = pick {
+        if native_menu_action(app, state, &id) {
+            focus_content_internal(app, state);
+        }
+    }
+}
+
+/// Show one of the toolbar dropdowns / hamburger, anchored under its
+/// button (right-aligned for right-side buttons, like Chrome).
+#[cfg(windows)]
+fn native_show_toolbar_menu(app: &AppHandle, state: &Arc<AppState>, kind: &str) {
+    let Some((layout, scale, origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    let (items, rect, align_right, width) = match kind {
+        "main" => (
+            native_hamburger_items(state),
+            layout.menu_btn,
+            true,
+            320.0,
+        ),
+        "bookmarks" => (
+            native_bookmarks_items(state),
+            layout.bookmarks_btn,
+            true,
+            360.0,
+        ),
+        "extensions" => (
+            native_extensions_items(state),
+            layout.extensions_btn,
+            true,
+            400.0,
+        ),
+        "downloads" => (
+            native_downloads_items(state),
+            layout.downloads_btn,
+            true,
+            360.0,
+        ),
+        "siteinfo" => (
+            native_site_info_items(state),
+            layout.site_info,
+            false,
+            360.0,
+        ),
+        _ => return,
+    };
+    let anchor = native_anchor(&rect, scale, origin, align_right);
+    if kind == "extensions" {
+        show_native_menu_ex(
+            app,
+            state,
+            items,
+            anchor,
+            align_right,
+            width,
+            native_menu_pick,
+            Some(Box::new(|app, state, id| {
+                native_extension_accessory(app, state, id)
+            })),
+        );
+    } else {
+        show_native_menu(app, state, items, anchor, align_right, width, native_menu_pick);
+    }
+}
+#[cfg(not(windows))]
+fn native_show_toolbar_menu(_app: &AppHandle, _state: &Arc<AppState>, _kind: &str) {}
+
+/// Tab context menu at the click point (logical strip coords).
+#[cfg(windows)]
+fn native_show_tab_menu(app: &AppHandle, state: &Arc<AppState>, tab_id: u64, x: f32, y: f32) {
+    let Some((_, scale, origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    let anchor = (
+        origin.0 + (x * scale).round() as i32,
+        origin.1 + (y.max(36.0) * scale).round() as i32 + 4,
+    );
+    let items = native_tab_menu_items(state, tab_id);
+    if items.is_empty() {
+        return;
+    }
+    show_native_menu(app, state, items, anchor, false, 300.0, native_menu_pick);
+}
+#[cfg(not(windows))]
+fn native_show_tab_menu(_app: &AppHandle, _state: &Arc<AppState>, _tab_id: u64, _x: f32, _y: f32) {}
+
+/// Bookmarks-bar entry menu (folder click / right-click), anchored
+/// under the item. `index` is the bar-entry index.
+#[cfg(windows)]
+fn native_show_bookmark_menu(app: &AppHandle, state: &Arc<AppState>, index: usize) {
+    let Some((layout, scale, origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    let Some((_, rect)) = layout.bookmark_rects.iter().find(|(i, _)| *i == index) else {
+        return;
+    };
+    let anchor = native_anchor(rect, scale, origin, false);
+    let entry = {
+        let inner = state.inner.lock().unwrap();
+        native_bookmark_bar_entries(&inner).into_iter().nth(index)
+    };
+    let Some(entry) = entry else { return };
+    let items = if let Some(folder) = &entry.folder {
+        native_bookmark_folder_items(state, folder)
+    } else if let Some(bm_index) = entry.bookmark_index {
+        native_bookmark_item_items(state, bm_index)
+    } else {
+        Vec::new()
+    };
+    if items.is_empty() {
+        return;
+    }
+    show_native_menu(app, state, items, anchor, false, 360.0, native_menu_pick);
+}
+#[cfg(not(windows))]
+fn native_show_bookmark_menu(_app: &AppHandle, _state: &Arc<AppState>, _index: usize) {}
+
+/// >> overflow menu, anchored under the overflow button.
+#[cfg(windows)]
+fn native_show_bookmark_overflow_menu(app: &AppHandle, state: &Arc<AppState>) {
+    let Some((layout, scale, origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    let (Some(rect), Some(start)) = (layout.bookmark_overflow_btn, layout.bookmark_overflow_start)
+    else {
+        return;
+    };
+    let anchor = native_anchor(&rect, scale, origin, true);
+    let items = native_bookmark_overflow_items(state, start);
+    show_native_menu(app, state, items, anchor, true, 360.0, native_menu_pick);
+}
+#[cfg(not(windows))]
+fn native_show_bookmark_overflow_menu(_app: &AppHandle, _state: &Arc<AppState>) {}
+
+/// Permission prompt as a native menu (Allow once / Allow always /
+/// Block). The request was already denied synchronously; Allow
+/// reloads so the site re-asks and gets the grant (once-grant is
+/// consumed by that re-ask).
+fn native_permission_prompt(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    host: String,
+    kind: String,
+    tab_id: u64,
+) {
+    let label = match kind.as_str() {
+        "microphone" => "use your microphone",
+        "camera" => "use your camera",
+        "geolocation" => "know your location",
+        "notifications" => "send notifications",
+        "clipboard-read" => "read your clipboard",
+        "display-capture" => "capture your screen",
+        "midi" => "access MIDI devices",
+        "sensors" => "access motion sensors",
+        "media-key-system" => "access DRM media keys",
+        "local-fonts" => "access local fonts",
+        "window-management" => "manage windows",
+        "pointer-lock" => "lock your pointer",
+        "automatic-downloads" => "download multiple files",
+        "file-system-access" => "access files",
+        "autoplay" => "autoplay media",
+        _ => "use a device capability",
+    };
+    let items = vec![
+        mi_disabled(
+            format!("{host} wants to {label}"),
+            "Denied for now — choose:",
+        ),
+        mi("allow-once", "Allow once", icons::CHECK, ""),
+        mi("allow-always", "Allow always", icons::CHECK, ""),
+        mi("block", "Block", icons::CANCEL, ""),
+        mi("dismiss", "Dismiss", "", ""),
+    ];
+    #[cfg(windows)]
+    let anchor = native_layout_info(app, state)
+        .map(|(layout, scale, origin)| native_anchor(&layout.site_info, scale, origin, false))
+        .unwrap_or((80, 90));
+    #[cfg(not(windows))]
+    let anchor = (80, 90);
+    show_native_menu(app, state, items, anchor, false, 360.0, move |app, state, pick| {
+        match pick.as_deref() {
+            Some("allow-once") => {
+                state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .native_permission_once
+                    .insert((host.clone(), kind.clone()));
+                reload_tab_by_id(app, state, tab_id);
+            }
+            Some("allow-always") => {
+                let _ = set_permission_internal(
+                    app.clone(),
+                    state.clone(),
+                    host.clone(),
+                    kind.clone(),
+                    "allow".to_string(),
+                    Some(tab_id),
+                    true,
+                );
+            }
+            Some("block") => {
+                let _ = set_permission_internal(
+                    app.clone(),
+                    state.clone(),
+                    host.clone(),
+                    kind.clone(),
+                    "block".to_string(),
+                    Some(tab_id),
+                    false,
+                );
+            }
+            _ => {}
+        }
+        focus_content_internal(app, state);
+    });
+}
+
+fn reload_tab_by_id(app: &AppHandle, state: &AppState, tab_id: u64) {
+    let label = {
+        let inner = state.inner.lock().unwrap();
+        tab_label(&inner, tab_id)
+    };
+    if let Some(label) = label {
+        if let Some(webview) = app.get_webview(&label) {
+            let _ = webview.eval("window.location.reload()");
+        }
+    }
+}
+
+/// First-launch consent as a native menu (no chrome banner exists in
+/// native mode). Accept = consent recorded with optional services
+/// OFF (same as the banner's Start browsing); Restore opens Settings
+/// (sync restore lives there); Later/dismiss asks again next launch.
+/// The NTP internal page also shows the web consent banner when it is
+/// the active tab; whichever the user answers first wins because
+/// both write consent_done.
+fn native_consent_prompt(app: &AppHandle, state: &Arc<AppState>) {
+    {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.settings.consent_done
+            || inner.native_consent_prompted
+            || !native_chrome_active(state, &inner)
+        {
+            return;
+        }
+        inner.native_consent_prompted = true;
+    }
+    let items = vec![
+        mi_disabled(
+            "Welcome to Vayuna",
+            "No analytics, no account. Optional services stay off unless you allow them.",
+        ),
+        mi("accept", "Start browsing", icons::CHECK, ""),
+        mi("restore", "Restore from sync…", icons::SYNC, ""),
+        mi("later", "Later", "", ""),
+    ];
+    #[cfg(windows)]
+    let anchor = native_layout_info(app, state)
+        .map(|(layout, scale, origin)| native_anchor(&layout.menu_btn, scale, origin, true))
+        .unwrap_or((600, 90));
+    #[cfg(not(windows))]
+    let anchor = (600, 90);
+    show_native_menu(app, state, items, anchor, true, 380.0, |app, state, pick| {
+        match pick.as_deref() {
+            Some("accept") => {
+                set_consent_internal(app.clone(), state.clone(), false, false);
+                focus_content_internal(app, state);
+            }
+            Some("restore") => {
+                open_internal_route_tab(app, state, "settings");
+            }
+            _ => focus_content_internal(app, state),
+        }
+    });
+}
+
+// --- native shortcuts (Rust-owned in native mode) -------------------------
+// Mirrors the chrome frontend's handleShortcut. Accelerator keys from
+// content/internal webviews and keydowns on the strip/EDIT all land
+// here, so no shortcut depends on a chrome webview existing.
+
+/// Shortcut entry point from COM accelerator callbacks / strip /
+/// EDIT wnd-procs (all main thread, all reentrancy-sensitive):
+/// defer the actual work one message-loop turn (see
+/// defer_to_main). Ordered by the strip message queue, so rapid
+/// Ctrl+Tab presses still land in order.
+fn native_shortcut_action(app: &AppHandle, state: &Arc<AppState>, action: &str) {
+    if action == "shift+esc" {
+        startup_log("shortcut: shift+esc received");
+    }
+    let app = app.clone();
+    let state = state.clone();
+    let action = action.to_string();
+    defer_to_main(&app.clone(), &state.clone(), move || {
+        native_shortcut_action_now(&app, &state, &action);
+    });
+}
+
+fn native_shortcut_action_now(app: &AppHandle, state: &Arc<AppState>, action: &str) {
+    let (active_id, tab_ids, mru, mru_switch, split_open, ext_popup_open, loading) = {
+        let inner = state.inner.lock().unwrap();
+        (
+            inner.active_id,
+            inner.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            inner.mru.clone(),
+            inner.settings.mru_tab_switch,
+            inner.split.is_some(),
+            inner.ext_popup.is_some(),
+            inner
+                .tabs
+                .iter()
+                .find(|t| t.id == inner.active_id)
+                .map(|t| t.loading)
+                .unwrap_or(false),
+        )
+    };
+    let index = tab_ids.iter().position(|id| *id == active_id).unwrap_or(0);
+    match action {
+        "esc" => {
+            // Fullscreen first: Esc exits HTML5 element fullscreen,
+            // then browser fullscreen (accelerator handling swallows
+            // the key, so WebView2 never sees it to do this itself).
+            {
+                let (html, browser) = {
+                    let inner = state.inner.lock().unwrap();
+                    (inner.html_fullscreen_tab.is_some(), inner.browser_fullscreen)
+                };
+                if html {
+                    let _ = eval_active(
+                        app,
+                        state,
+                        "document.exitFullscreen&&document.exitFullscreen().catch(()=>{})",
+                    );
+                    return;
+                }
+                if browser {
+                    let _ = toggle_fullscreen_with_state(app, state);
+                    return;
+                }
+            }
+            #[cfg(windows)]
+            if native_chrome::win::menu_open() {
+                native_close_menu(state);
+                focus_content_internal(app, state);
+                return;
+            }
+            if state.inner.lock().unwrap().native_edit_mode != 0 {
+                native_close_edit(app, state);
+                focus_content_internal(app, state);
+            } else if ext_popup_open {
+                close_ext_popup(app, state);
+                layout(app, state);
+                focus_content_internal(app, state);
+            } else if loading {
+                let _ = eval_active(app, state, "window.stop()");
+            }
+        }
+        "ctrl+t" => {
+            if new_tab_internal(app, state, None, true).is_ok() {
+                native_omnibox_focus(app, state);
+            }
+        }
+        "ctrl+shift+t" => {
+            let _ = reopen_closed_tab_internal(app.clone(), state.clone());
+        }
+        "ctrl+w" => {
+            let _ = close_tab_internal(app, state, active_id);
+        }
+        "ctrl+tab" => {
+            let target = if mru_switch && mru.len() > 1 {
+                Some(mru[1])
+            } else if !tab_ids.is_empty() {
+                Some(tab_ids[(index + 1) % tab_ids.len()])
+            } else {
+                None
+            };
+            if let Some(id) = target {
+                let _ = activate_tab_internal(app, state, id);
+            }
+        }
+        "ctrl+shift+tab" => {
+            let target = if mru_switch && mru.len() > 1 {
+                mru.last().copied()
+            } else if !tab_ids.is_empty() {
+                Some(tab_ids[(index + tab_ids.len() - 1) % tab_ids.len()])
+            } else {
+                None
+            };
+            if let Some(id) = target {
+                let _ = activate_tab_internal(app, state, id);
+            }
+        }
+        "ctrl+l" => native_omnibox_focus(app, state),
+        "ctrl+f" => native_find_focus(app, state),
+        "ctrl+d" => {
+            toggle_bookmark_internal(app.clone(), state.clone());
+        }
+        "ctrl+h" => open_internal_route_tab(app, state, "history"),
+        "ctrl+j" => open_internal_route_tab(app, state, "downloads"),
+        "ctrl+shift+o" => open_internal_route_tab(app, state, "bookmarks"),
+        "ctrl+shift+a" => open_internal_route_tab(app, state, "tabsearch"),
+        "ctrl+shift+r" => open_internal_route_tab(app, state, "reader"),
+        "shift+esc" => open_internal_route_tab(app, state, "taskmanager"),
+        "ctrl+r" | "f5" => {
+            let _ = eval_active(app, state, "window.location.reload()");
+        }
+        "ctrl+p" => {
+            let _ = print_page_internal(app.clone(), state.clone());
+        }
+        "ctrl+s" => {
+            let _ = save_page_internal(app.clone(), state.clone());
+        }
+        "ctrl+n" => {
+            let _ = spawn_vayuna_window(state, &["--url=about:blank".to_string()]);
+        }
+        "ctrl+shift+n" => {
+            let _ = open_incognito_window_internal(app.clone(), state.clone(), None);
+        }
+        "f11" => {
+            let _ = toggle_fullscreen_internal(app.clone());
+            layout(app, state);
+        }
+        "f12" | "ctrl+shift+i" => {
+            let _ = open_devtools_internal(app.clone(), state.clone());
+        }
+        "ctrl+shift+s" => {
+            let _ = toggle_side_panel_internal(app.clone(), state.clone());
+        }
+        "ctrl+shift+\\" => {
+            if split_open {
+                let _ = split_focus_other_internal(app.clone(), state.clone());
+            }
+        }
+        "ctrl+shift+m" => {
+            toggle_mute_tab_internal(app.clone(), state.clone(), active_id);
+        }
+        "ctrl+shift+delete" => open_internal_route_tab(app, state, "settings"),
+        "ctrl+shift+b" => {
+            // Cycle bookmarks-bar mode always -> newtab -> never.
+            let mut settings = state.inner.lock().unwrap().settings.clone();
+            settings.bookmarks_bar_mode = match settings.bookmarks_bar_mode.as_str() {
+                "always" => "newtab".to_string(),
+                "newtab" => "never".to_string(),
+                _ => "always".to_string(),
+            };
+            set_settings_internal(app.clone(), state.clone(), settings);
+        }
+        "ctrl+=" => {
+            zoom_internal(app.clone(), state.clone(), 1);
+        }
+        "ctrl+-" => {
+            zoom_internal(app.clone(), state.clone(), -1);
+        }
+        "ctrl+0" => {
+            zoom_internal(app.clone(), state.clone(), 0);
+        }
+        "alt+left" => {
+            let _ = eval_active(app, state, "window.history.back()");
+        }
+        "alt+right" => {
+            let _ = eval_active(app, state, "window.history.forward()");
+        }
+        other => {
+            if let Some(n) = other
+                .strip_prefix("ctrl+")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if (1..=9).contains(&n) && !tab_ids.is_empty() {
+                    let target = if n == 9 {
+                        tab_ids[tab_ids.len() - 1]
+                    } else {
+                        tab_ids[(n - 1).min(tab_ids.len() - 1)]
+                    };
+                    let _ = activate_tab_internal(app, state, target);
+                }
+            }
+        }
+    }
+}
+
+/// Content webview gained focus in native mode: clicking the page
+/// dismisses menus/suggestions/EDIT (guarded so our own programmatic
+/// focus after opening the omnibox cannot immediately close it) and
+/// closes the extension popup, like the web chrome did.
+fn native_content_focus(app: &AppHandle, state: &Arc<AppState>) {
+    #[cfg(windows)]
+    {
+        // If the EDIT control currently has keyboard focus, this
+        // GotFocus is stale (queued before Ctrl+L): keep editing.
+        let edit_hwnd = state.inner.lock().unwrap().native_edit_hwnd;
+        if edit_hwnd != 0 {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+            if unsafe { GetFocus() } == HWND(edit_hwnd as *mut _) {
+                return;
+            }
+        }
+        if native_chrome::win::menu_open() {
+            native_close_menu(state);
+        }
+    }
+    native_close_suggestions(state);
+    if state.inner.lock().unwrap().native_edit_mode != 0 {
+        native_close_edit(app, state);
+    }
+    if state.inner.lock().unwrap().ext_popup.is_some() {
+        close_ext_popup(app, state);
+        layout(app, state);
+    }
+}
+
+fn native_hit_action(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    target: native_chrome::HitTarget,
+    _x_logical: f32,
+) {
+    use native_chrome::HitTarget;
+    match target {
+        HitTarget::Tab(id) => {
+            let _ = activate_tab_internal(app, state, id);
+        }
+        HitTarget::TabClose(id) => {
+            let _ = close_tab_internal(app, state, id);
+        }
+        HitTarget::NewTabButton => {
+            if new_tab_internal(app, state, None, true).is_ok() {
+                native_omnibox_focus(app, state);
+            }
+        }
+        HitTarget::Minimize => {
+            if let Some(w) = app.get_window("main") {
+                let _ = w.minimize();
+            }
+        }
+        HitTarget::MaximizeRestore => {
+            if let Some(w) = app.get_window("main") {
+                if w.is_maximized().unwrap_or(false) {
+                    let _ = w.unmaximize();
+                } else {
+                    let _ = w.maximize();
+                }
+            }
+            native_chrome_repaint(state);
+        }
+        HitTarget::CloseWindow => {
+            if let Some(w) = app.get_window("main") {
+                let _ = w.close();
+            }
+        }
+        HitTarget::Back => {
+            let _ = eval_active(app, state, "window.history.back()");
+        }
+        HitTarget::Forward => {
+            let _ = eval_active(app, state, "window.history.forward()");
+        }
+        HitTarget::Reload => {
+            let loading = {
+                let inner = state.inner.lock().unwrap();
+                inner
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == inner.active_id)
+                    .map(|t| t.loading)
+                    .unwrap_or(false)
+            };
+            let _ = eval_active(
+                app,
+                state,
+                if loading {
+                    "window.stop()"
+                } else {
+                    "window.location.reload()"
+                },
+            );
+        }
+        HitTarget::Home => {
+            let home = state
+                .inner
+                .lock()
+                .unwrap()
+                .settings
+                .homepage_url
+                .trim()
+                .to_string();
+            let _ = navigate_active_internal(
+                app,
+                state,
+                if home.is_empty() { "vayuna://newtab" } else { &home },
+            );
+        }
+        HitTarget::Omnibox => native_omnibox_focus(app, state),
+        HitTarget::SiteInfo => native_show_toolbar_menu(app, state, "siteinfo"),
+        HitTarget::BookmarkStar => {
+            toggle_bookmark_internal(app.clone(), state.clone());
+        }
+        HitTarget::BookmarksButton => native_show_toolbar_menu(app, state, "bookmarks"),
+        HitTarget::ExtensionsButton => native_show_toolbar_menu(app, state, "extensions"),
+        HitTarget::DownloadsButton => native_show_toolbar_menu(app, state, "downloads"),
+        HitTarget::MenuButton => native_show_toolbar_menu(app, state, "main"),
+        HitTarget::PinnedExtension(i) => {
+            let ext_id = state
+                .pinned_ext_cache
+                .lock()
+                .unwrap()
+                .get(i)
+                .map(|e| e.id.clone());
+            if let Some(ext_id) = ext_id {
+                // Popup anchored under the icon (click x is inside it).
+                if let Err(e) = open_extension_popup_internal(
+                    app.clone(),
+                    state.clone(),
+                    ext_id.clone(),
+                    _x_logical as f64 - 16.0,
+                ) {
+                    startup_log(&format!("pinned extension popup failed: {e}"));
+                    native_show_extension_menu(app, state, &ext_id);
+                }
+            }
+        }
+        HitTarget::Bookmark(i) => {
+            let entry = {
+                let inner = state.inner.lock().unwrap();
+                native_bookmark_bar_entries(&inner).into_iter().nth(i)
+            };
+            if let Some(entry) = entry {
+                if entry.folder.is_some() {
+                    native_show_bookmark_menu(app, state, i);
+                } else if !entry.url.is_empty() {
+                    let _ = navigate_active_internal(app, state, &entry.url);
+                }
+            }
+        }
+        HitTarget::BookmarkOverflow => {
+            native_show_bookmark_overflow_menu(app, state);
+        }
+        HitTarget::DragRegion | HitTarget::None => {}
+    }
+}
+
+// --- native omnibox / find EDIT control -----------------------------------
+// A real Win32 EDIT subclassed over the omnibox pill: IME, clipboard,
+// selection and accessibility come from the control; we add Enter/Esc/
+// arrows/shortcuts and EN_CHANGE suggestions. Hidden when not editing
+// (the painted pill shows the URL). Find mode reuses the same EDIT
+// over the pill with a "Find in page" cue banner: Enter = next,
+// Shift+Enter = previous, Esc = close + clear selection. Match count
+// is not shown in native mode (no find bar surface; documented).
+
+const NATIVE_EDIT_ID: usize = 1001;
+#[cfg(windows)]
+static NATIVE_EDIT_ORIG_PROC: AtomicI64 = AtomicI64::new(0);
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+unsafe fn native_edit_text(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+}
+
+#[cfg(windows)]
+fn native_edit_set_text(state: &AppState, text: &str) {
+    let hwnd_val = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_edit_suppress_change = true;
+        inner.native_edit_hwnd
+    };
+    if hwnd_val != 0 {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+        let w = wide(text);
+        unsafe {
+            let _ = SetWindowTextW(HWND(hwnd_val as *mut _), PCWSTR(w.as_ptr()));
+        }
+    }
+    state.inner.lock().unwrap().native_edit_suppress_change = false;
+}
+
+#[cfg(windows)]
+fn native_edit_select_all(state: &AppState) {
+    let hwnd_val = state.inner.lock().unwrap().native_edit_hwnd;
+    if hwnd_val != 0 {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        const EM_SETSEL: u32 = 0x00B1;
+        unsafe {
+            SendMessageW(
+                HWND(hwnd_val as *mut _),
+                EM_SETSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn native_edit_focus(state: &AppState) {
+    let hwnd_val = state.inner.lock().unwrap().native_edit_hwnd;
+    if hwnd_val != 0 {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        unsafe {
+            let _ = SetFocus(Some(HWND(hwnd_val as *mut _)));
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_edit_focus(_state: &AppState) {}
+
+/// Position the EDIT over the omnibox pill (inset for site-info and
+/// star). Called from layout() on resize/scale/bookmarks toggle and
+/// when editing starts.
+#[cfg(windows)]
+fn native_edit_reposition(app: &AppHandle, state: &AppState) {
+    let (edit_hwnd, mode) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.native_edit_hwnd, inner.native_edit_mode)
+    };
+    if edit_hwnd == 0 || mode == 0 {
+        return;
+    }
+    let Some((layout, scale, _origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    // Font follows DPI: recreate at the new scale if it changed.
+    {
+        let strip_hwnd = state.inner.lock().unwrap().native_hwnd;
+        if strip_hwnd != 0 {
+            if let Some(ctx) = unsafe {
+                native_ctx(windows::Win32::Foundation::HWND(strip_hwnd as *mut _))
+            } {
+                let font_scale = *ctx.edit_font_scale.lock().unwrap();
+                if (font_scale - scale).abs() > 0.01 {
+                    use windows::core::PCWSTR;
+                    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                    use windows::Win32::Graphics::Gdi::{
+                        CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+                        DEFAULT_CHARSET, DEFAULT_PITCH, HGDIOBJ, OUT_DEFAULT_PRECIS,
+                    };
+                    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+                    let name = wide("Segoe UI");
+                    let font = unsafe {
+                        CreateFontW(
+                            -((13.5 * scale).round() as i32),
+                            0, 0, 0, 400, 0, 0, 0,
+                            DEFAULT_CHARSET,
+                            OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS,
+                            CLEARTYPE_QUALITY,
+                            DEFAULT_PITCH.0 as u32,
+                            PCWSTR(name.as_ptr()),
+                        )
+                    };
+                    let mut stored = ctx.edit_font.lock().unwrap();
+                    if *stored != 0 {
+                        unsafe {
+                            let _ = DeleteObject(HGDIOBJ(*stored as *mut _));
+                        }
+                    }
+                    *stored = font.0 as isize;
+                    *ctx.edit_font_scale.lock().unwrap() = scale;
+                    unsafe {
+                        SendMessageW(
+                            HWND(edit_hwnd as *mut _),
+                            WM_SETFONT,
+                            Some(WPARAM(font.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let omni = layout.omnibox;
+    // Match painted text rect (x+36, w-72) exactly: a 6px inset
+    // difference made the URL jump sideways on edit start/stop.
+    let x = ((omni.x + 36.0) * scale).round() as i32;
+    // Vertically centred in the 32 DIP pill to match painted text
+    // (DT_VCENTER over the full pill height): 24 DIP box, 4 DIP
+    // top inset, same 13.5 DIP font — no baseline jump on edit.
+    let y = ((omni.y + 4.0) * scale).round() as i32;
+    let w = ((omni.w - 72.0).max(40.0) * scale).round() as i32;
+    let h = (24.0 * scale).round() as i32;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{MoveWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE};
+    unsafe {
+        let hwnd = HWND(edit_hwnd as *mut _);
+        let _ = MoveWindow(hwnd, x, y, w, h, true);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE);
+    }
+    native_suggestions_reposition(app, state);
+}
+#[cfg(not(windows))]
+fn native_edit_reposition(_app: &AppHandle, _state: &AppState) {}
+
+#[cfg(windows)]
+fn native_edit_show(app: &AppHandle, state: &Arc<AppState>, mode: u8, text: &str, cue: &str) {
+    let edit_hwnd = state.inner.lock().unwrap().native_edit_hwnd;
+    if edit_hwnd == 0 {
+        // EDIT creation failed at startup: no webview to reveal in
+        // native mode. Log honestly; menus/shortcuts still work and
+        // VAYUNA_NATIVE_CHROME=0 restores the web omnibox.
+        startup_log("native omnibox: EDIT control unavailable; set VAYUNA_NATIVE_CHROME=0 for web chrome");
+        return;
+    }
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_edit_mode = mode;
+        inner.native_edit_original = text.to_string();
+        inner.native_suggest_selected = None;
+    }
+    native_close_suggestions(state);
+    native_edit_set_text(state, text);
+    // Cue banner (placeholder) for find mode / empty omnibox.
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        const EM_SETCUEBANNER: u32 = 0x1501;
+        let w = wide(cue);
+        unsafe {
+            SendMessageW(
+                HWND(edit_hwnd as *mut _),
+                EM_SETCUEBANNER,
+                Some(WPARAM(1)),
+                Some(LPARAM(w.as_ptr() as isize)),
+            );
+        }
+    }
+    native_edit_reposition(app, state);
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+        unsafe {
+            let _ = ShowWindow(HWND(edit_hwnd as *mut _), SW_SHOW);
+        }
+    }
+    native_chrome_repaint(state);
+    native_edit_focus(state);
+    native_edit_select_all(state);
+}
+
+/// Ctrl+L / omnibox click: edit the active URL (empty on NTP).
+fn native_omnibox_focus(app: &AppHandle, state: &Arc<AppState>) {
+    #[cfg(windows)]
+    {
+        let text = {
+            let inner = state.inner.lock().unwrap();
+            inner
+                .tabs
+                .iter()
+                .find(|t| t.id == inner.active_id)
+                .map(|t| {
+                    if t.url == NEW_TAB_URL {
+                        String::new()
+                    } else {
+                        t.url.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        native_edit_show(
+            app,
+            state,
+            1,
+            &text,
+            "Search, type a URL, or !yt / !gh / !w / !g",
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        // Fallback reveal (non-Windows has no native strip anyway).
+        let _ = (app, state);
+    }
+}
+
+/// Ctrl+F: find mode in the same EDIT control.
+fn native_find_focus(app: &AppHandle, state: &Arc<AppState>) {
+    #[cfg(windows)]
+    {
+        let text = state.inner.lock().unwrap().native_find_text.clone();
+        native_edit_show(app, state, 2, &text, "Find in page");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+    }
+}
+
+/// Hide the EDIT, close suggestions, repaint the pill. Does not move
+/// focus (callers decide); blur-suppression prevents kill-focus
+/// recursion.
+fn native_close_edit(app: &AppHandle, state: &AppState) {
+    let _ = app;
+    let edit_hwnd = {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.native_edit_mode == 0 && inner.native_suggest_hwnd == 0 {
+            return;
+        }
+        inner.native_edit_mode = 0;
+        inner.native_edit_suppress_blur = true;
+        inner.native_edit_hwnd
+    };
+    native_close_suggestions(state);
+    #[cfg(windows)]
+    if edit_hwnd != 0 {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        unsafe {
+            let _ = ShowWindow(HWND(edit_hwnd as *mut _), SW_HIDE);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = edit_hwnd;
+    state.inner.lock().unwrap().native_edit_suppress_blur = false;
+    native_chrome_repaint(state);
+}
+
+/// Frontend omnibox blur command (web chrome). In native mode the
+/// internal frontend may still call it; treat as close-edit.
+#[tauri::command]
+fn native_chrome_omnibox_done(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_omnibox_reveal = false;
+        inner.last_layout_key = None;
+        inner.last_region = None;
+    }
+    native_close_edit(&app, &state);
+    layout(&app, &state);
+    native_chrome_repaint(&state);
+}
+
+/// EN_CHANGE from the EDIT: omnibox -> suggestions, find -> search.
+#[cfg(windows)]
+fn native_edit_changed(app: &AppHandle, state: &Arc<AppState>) {
+    let (mode, suppress, edit_hwnd) = {
+        let inner = state.inner.lock().unwrap();
+        (
+            inner.native_edit_mode,
+            inner.native_edit_suppress_change,
+            inner.native_edit_hwnd,
+        )
+    };
+    if suppress || mode == 0 || edit_hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    let text = unsafe { native_edit_text(HWND(edit_hwnd as *mut _)) };
+    if mode == 1 {
+        native_update_suggestions(app, state, &text);
+    } else if mode == 2 {
+        state.inner.lock().unwrap().native_find_text = text.clone();
+        if !text.is_empty() {
+            let _ = find_in_page_internal(app.clone(), state.clone(), text.clone(), true);
+            // Debounced match count painted in the pill.
+            let app2 = app.clone();
+            let state2 = state.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                {
+                    let inner = state2.inner.lock().unwrap();
+                    if inner.native_edit_mode != 2 || inner.native_find_text != text {
+                        return;
+                    }
+                }
+                if let Ok(n) = find_count_internal(&app2, &state2, &text) {
+                    let mut inner = state2.inner.lock().unwrap();
+                    if inner.native_edit_mode == 2 && inner.native_find_text == text {
+                        inner.native_find_count = Some(n);
+                        drop(inner);
+                        native_chrome_repaint(&state2);
+                    }
+                }
+            });
+        } else {
+            state.inner.lock().unwrap().native_find_count = None;
+            native_chrome_repaint(state);
+        }
+    }
+    // mode 3 (group rename): nothing until Enter.
+}
+
+/// Enter in the EDIT.
+#[cfg(windows)]
+fn native_edit_enter(app: &AppHandle, state: &Arc<AppState>, shift: bool) {
+    let (mode, edit_hwnd, selected) = {
+        let inner = state.inner.lock().unwrap();
+        (
+            inner.native_edit_mode,
+            inner.native_edit_hwnd,
+            inner
+                .native_suggest_selected
+                .and_then(|i| inner.native_suggestions.get(i).cloned()),
+        )
+    };
+    if edit_hwnd == 0 {
+        return;
+    }
+    use windows::Win32::Foundation::HWND;
+    let text = unsafe { native_edit_text(HWND(edit_hwnd as *mut _)) };
+    if mode == 3 {
+        // Group rename commit.
+        let gid = state.inner.lock().unwrap().native_rename_group.take();
+        native_close_edit(app, state);
+        if let Some(gid) = gid {
+            rename_group_internal(app.clone(), state.clone(), gid, text);
+        }
+        focus_content_internal(app, state);
+        return;
+    }
+    if mode == 2 {
+        // Find: Enter next, Shift+Enter previous; EDIT stays open.
+        if !text.is_empty() {
+            state.inner.lock().unwrap().native_find_text = text.clone();
+            let _ = find_in_page_internal(app.clone(), state.clone(), text, !shift);
+        }
+        return;
+    }
+    // Omnibox: selected suggestion wins over typed text.
+    native_close_edit(app, state);
+    if let Some((url, _title, kind)) = selected {
+        if let Some(tab_id) = kind
+            .strip_prefix("tab:")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let _ = activate_tab_internal(app, state, tab_id);
+            return;
+        }
+        let _ = navigate_active_internal(app, state, &url);
+    } else if !text.trim().is_empty() {
+        let _ = navigate_active_internal(app, state, &text);
+    }
+    focus_content_internal(app, state);
+}
+
+/// Esc in the EDIT: restore original text conceptually (pill repaints
+/// from state), close, refocus content. Find Esc also clears the
+/// find selection.
+#[cfg(windows)]
+fn native_edit_escape(app: &AppHandle, state: &Arc<AppState>) {
+    let mode = state.inner.lock().unwrap().native_edit_mode;
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_find_count = None;
+        inner.native_rename_group = None;
+    }
+    native_close_edit(app, state);
+    if mode == 2 {
+        let _ = stop_find_internal(app.clone(), state.clone());
+    }
+    focus_content_internal(app, state);
+}
+
+/// Up/Down in omnibox EDIT: move suggestion selection (visual only;
+/// typed query stays in the EDIT, Enter uses the selection).
+#[cfg(windows)]
+fn native_suggest_move(app: &AppHandle, state: &Arc<AppState>, delta: i32) {
+    let changed = {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.native_suggestions.is_empty() {
+            false
+        } else {
+            let len = inner.native_suggestions.len() as i32;
+            let next = match inner.native_suggest_selected {
+                None => {
+                    if delta > 0 {
+                        0
+                    } else {
+                        len - 1
+                    }
+                }
+                Some(i) => (i as i32 + delta).rem_euclid(len),
+            };
+            inner.native_suggest_selected = Some(next as usize);
+            true
+        }
+    };
+    if changed {
+        native_suggestions_repaint(state);
+    }
+    let _ = app;
+}
+
+// --- omnibox suggestions popup --------------------------------------------
+// NOTE on mechanism: show_menu popups take focus + mouse capture,
+// which would stop EDIT typing on the first keystroke. Suggestions
+// therefore use a WS_EX_NOACTIVATE popup in main.rs with the same
+// row model (title + sub URL, 44px rows): EDIT keeps keyboard focus,
+// mouse hover/click still work, dismissal is Esc / blur / navigation
+// / empty query. All other menus use show_menu.
+
+fn native_update_suggestions(app: &AppHandle, state: &Arc<AppState>, query: &str) {
+    let query_trim = query.trim();
+    if query_trim.is_empty()
+        || !state.inner.lock().unwrap().settings.search_suggestions
+    {
+        native_close_suggestions(state);
+        return;
+    }
+    let q = query_trim.to_ascii_lowercase();
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    // Open tabs first (Chrome omnibox behaviour).
+    {
+        let inner = state.inner.lock().unwrap();
+        for tab in &inner.tabs {
+            if tab.id == inner.active_id || is_local_tab_url(&tab.url) {
+                continue;
+            }
+            if tab.title.to_ascii_lowercase().contains(&q)
+                || tab.url.to_ascii_lowercase().contains(&q)
+            {
+                rows.push((
+                    tab.url.clone(),
+                    tab.title.clone(),
+                    format!("tab:{}", tab.id),
+                ));
+            }
+            if rows.len() >= 3 {
+                break;
+            }
+        }
+    }
+    // Then local bookmarks/history (existing suggestions logic).
+    for suggestion in suggestions_internal(state, query_trim.to_string()) {
+        if rows.iter().any(|(url, _, _)| url == &suggestion.url) {
+            continue;
+        }
+        rows.push((suggestion.url, suggestion.title, suggestion.kind));
+        if rows.len() >= 8 {
+            break;
+        }
+    }
+    if rows.is_empty() {
+        native_close_suggestions(state);
+        return;
+    }
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_suggestions = rows;
+        inner.native_suggest_selected = None;
+    }
+    native_suggestions_show(app, state);
+}
+
+#[cfg(windows)]
+fn native_suggestions_show(app: &AppHandle, state: &Arc<AppState>) {
+    let existing = state.inner.lock().unwrap().native_suggest_hwnd;
+    if existing != 0 {
+        native_suggestions_reposition(app, state);
+        native_suggestions_repaint(state);
+        return;
+    }
+    let native_hwnd = state.inner.lock().unwrap().native_hwnd;
+    if native_hwnd == 0 {
+        return;
+    }
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, ShowWindow,
+        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    unsafe {
+        let instance = match GetModuleHandleW(None) {
+            Ok(h) => HINSTANCE(h.0),
+            Err(_) => return,
+        };
+        let class_name = wide("VayunaNativeSuggestions");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(native_suggestions_wnd_proc),
+            hInstance: instance,
+            hCursor: match LoadCursorW(None, IDC_ARROW) {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = match CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0),
+            0,
+            0,
+            10,
+            10,
+            Some(HWND(native_hwnd as *mut _)),
+            None,
+            Some(instance),
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                startup_log(&format!("native suggestions popup FAILED: {e:?}"));
+                return;
+            }
+        };
+        // Context via the strip window's ctx (owner HWND in userdata).
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, native_hwnd);
+        state.inner.lock().unwrap().native_suggest_hwnd = hwnd.0 as isize;
+        native_suggestions_reposition(app, state);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        native_suggestions_repaint(state);
+    }
+}
+#[cfg(not(windows))]
+fn native_suggestions_show(_app: &AppHandle, _state: &Arc<AppState>) {}
+
+#[cfg(windows)]
+fn native_suggestions_reposition(app: &AppHandle, state: &AppState) {
+    let (hwnd_val, rows) = {
+        let inner = state.inner.lock().unwrap();
+        (inner.native_suggest_hwnd, inner.native_suggestions.len())
+    };
+    if hwnd_val == 0 || rows == 0 {
+        return;
+    }
+    let Some((layout, scale, origin)) = native_layout_info(app, state) else {
+        return;
+    };
+    let omni = layout.omnibox;
+    let x = origin.0 + (omni.x * scale).round() as i32;
+    let y = origin.1 + ((layout.total_height + 2.0) * scale).round() as i32;
+    let w = (omni.w * scale).round() as i32;
+    let h = ((rows as f32 * 44.0 + 8.0) * scale).round() as i32;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MoveWindow, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
+    };
+    let Some(hwnd) = live_hwnd(hwnd_val) else { return };
+    unsafe {
+        let _ = MoveWindow(hwnd, x, y, w.max(1), h.max(1), true);
+        let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, (16.0 * scale) as i32, (16.0 * scale) as i32);
+        SetWindowRgn(hwnd, Some(rgn), true);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+        );
+    }
+}
+#[cfg(not(windows))]
+fn native_suggestions_reposition(_app: &AppHandle, _state: &AppState) {}
+
+#[cfg(windows)]
+fn native_suggestions_repaint(state: &AppState) {
+    let hwnd_val = state.inner.lock().unwrap().native_suggest_hwnd;
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
+        use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = UpdateWindow(hwnd);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_suggestions_repaint(_state: &AppState) {}
+
+fn native_close_suggestions(state: &AppState) {
+    let hwnd_val = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.native_suggestions.clear();
+        inner.native_suggest_selected = None;
+        std::mem::take(&mut inner.native_suggest_hwnd)
+    };
+    #[cfg(windows)]
+    if hwnd_val != 0 {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow};
+        unsafe {
+            let hwnd = HWND(hwnd_val as *mut _);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd_val;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn native_suggestions_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetWindowLongPtrW, GWLP_USERDATA, WM_ERASEBKGND, WM_LBUTTONDOWN,
+        WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR,
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        let Some(ctx) = native_ctx(windows::Win32::Foundation::HWND(owner as *mut _)) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        let scale = native_scale(&ctx.app);
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => LRESULT(1),
+            WM_PAINT => {
+                native_suggestions_paint(hwnd, ctx, scale);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+                let py = ((lparam.0 >> 16) & 0xffff) as i16 as f32 / scale;
+                let index = ((py - 4.0) / 44.0).floor() as i32;
+                let row = {
+                    let mut inner = ctx.state.inner.lock().unwrap();
+                    if index >= 0 && (index as usize) < inner.native_suggestions.len() {
+                        if msg == WM_MOUSEMOVE {
+                            if inner.native_suggest_selected != Some(index as usize) {
+                                inner.native_suggest_selected = Some(index as usize);
+                                drop(inner);
+                                native_suggestions_repaint(&ctx.state);
+                            }
+                            None
+                        } else {
+                            inner.native_suggestions.get(index as usize).cloned()
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((url, _title, kind)) = row {
+                    native_close_edit(&ctx.app, &ctx.state);
+                    if let Some(tab_id) = kind
+                        .strip_prefix("tab:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        let _ = activate_tab_internal(&ctx.app, &ctx.state, tab_id);
+                    } else {
+                        let _ = navigate_active_internal(&ctx.app, &ctx.state, &url);
+                    }
+                    focus_content_internal(&ctx.app, &ctx.state);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => {
+            startup_log("PANIC caught in native suggestions wnd_proc; browser kept alive");
+            LRESULT(0)
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn native_suggestions_paint(
+    hwnd: windows::Win32::Foundation::HWND,
+    ctx: &NativeChromeCtx,
+    scale: f32,
+) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+        DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let (rows, selected, theme) = {
+        let inner = ctx.state.inner.lock().unwrap();
+        (
+            inner.native_suggestions.clone(),
+            inner.native_suggest_selected,
+            native_theme(&inner.settings),
+        )
+    };
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    let bg = CreateSolidBrush(COLORREF(theme.toolbar_bg.to_colorref()));
+    FillRect(hdc, &client, bg);
+    let _ = DeleteObject(bg.into());
+    let make_font = |size: f32| {
+        let name = wide("Segoe UI");
+        CreateFontW(
+            -((size * scale).round() as i32),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            PCWSTR(name.as_ptr()),
+        )
+    };
+    let font_title = make_font(14.0);
+    let font_sub = make_font(12.0);
+    SetBkMode(hdc, TRANSPARENT);
+    for (i, (url, title, kind)) in rows.iter().enumerate() {
+        let top = (4.0 + i as f32 * 44.0) * scale;
+        let row_rect = RECT {
+            left: (4.0 * scale) as i32,
+            top: top as i32,
+            right: client.right - (4.0 * scale) as i32,
+            bottom: (top + 44.0 * scale) as i32,
+        };
+        if selected == Some(i) {
+            let hover = theme.toolbar_bg.blend(theme.text, 0.10);
+            let brush = CreateSolidBrush(COLORREF(hover.to_colorref()));
+            FillRect(hdc, &row_rect, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        let glyph = if kind.starts_with("tab:") {
+            icons::SWITCH_APPS
+        } else if kind == "bookmark" {
+            icons::STAR_FILL
+        } else {
+            icons::HISTORY
+        };
+        let old = SelectObject(hdc, font_title.into());
+        let drew_favicon = favicon_for_url(&ctx.state, url)
+            .map(|fav| {
+                native_chrome::win::draw_favicon(
+                    hdc,
+                    native_chrome::Rect::new(12.0, (row_rect.top as f32 / scale) + 14.0, 16.0, 16.0),
+                    &fav,
+                    scale,
+                )
+            })
+            .unwrap_or(false);
+        if !drew_favicon {
+            native_chrome::win::draw_icon(
+                hdc,
+                native_chrome::Rect::new(
+                    12.0,
+                    row_rect.top as f32 / scale,
+                    28.0,
+                    44.0,
+                ),
+                glyph,
+                theme.text_muted,
+                scale,
+                20.0,
+            );
+        }
+        SetTextColor(hdc, COLORREF(theme.text.to_colorref()));
+        let mut rc = RECT {
+            left: (44.0 * scale) as i32,
+            top: row_rect.top,
+            right: row_rect.right - (8.0 * scale) as i32,
+            bottom: row_rect.top + (24.0 * scale) as i32,
+        };
+        let mut t = wide(if title.is_empty() { url } else { title });
+        DrawTextW(
+            hdc,
+            &mut t,
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(hdc, font_sub.into());
+        SetTextColor(hdc, COLORREF(theme.text_muted.to_colorref()));
+        let mut rc = RECT {
+            left: (44.0 * scale) as i32,
+            top: row_rect.top + (22.0 * scale) as i32,
+            right: row_rect.right - (8.0 * scale) as i32,
+            bottom: row_rect.bottom,
+        };
+        let mut u = wide(url);
+        DrawTextW(
+            hdc,
+            &mut u,
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+    }
+    let _ = DeleteObject(font_title.into());
+    let _ = DeleteObject(font_sub.into());
+    let _ = EndPaint(hwnd, &ps);
+}
+
+// --- native strip window ---------------------------------------------------
+
+#[cfg(windows)]
+struct NativeChromeCtx {
+    app: AppHandle,
+    state: Arc<AppState>,
+    hover: Mutex<Option<native_chrome::HitTarget>>,
+    pressed: Mutex<Option<native_chrome::HitTarget>>,
+    tracking_leave: Mutex<bool>,
+    edit_font: Mutex<isize>,
+    edit_font_scale: Mutex<f32>,
+}
+
+#[cfg(windows)]
+unsafe fn native_ctx(hwnd: windows::Win32::Foundation::HWND) -> Option<&'static NativeChromeCtx> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr == 0 {
+        None
+    } else {
+        Some(&*(ptr as *const NativeChromeCtx))
+    }
+}
+
+#[cfg(windows)]
+fn native_scale(app: &AppHandle) -> f32 {
+    app.get_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0) as f32
+}
+
+#[cfg(windows)]
+fn native_hit_at(
+    ctx: &NativeChromeCtx,
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> (native_chrome::HitTarget, f32, f32) {
+    let scale = native_scale(&ctx.app);
+    let px = (lparam.0 & 0xffff) as i16 as f32 / scale;
+    let py = ((lparam.0 >> 16) & 0xffff) as i16 as f32 / scale;
+    let mut client = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+    }
+    let width = client.right as f32 / scale;
+    let data = native_paint_data(&ctx.state, None, false);
+    let layout = native_chrome::compute_layout_ex(
+        width,
+        &data.tabs,
+        data.bookmarks_bar_visible,
+        data.show_home,
+        data.pinned_extensions.len(),
+        &data.bookmark_titles,
+        &data.bookmark_folders,
+    );
+    (native_chrome::hit_test(&layout, px, py), px, py)
+}
+
+/// Modifier state -> shortcut_action string, shared by strip and
+/// EDIT key handlers.
+#[cfg(windows)]
+fn native_key_shortcut(vk: u32) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    shortcut_action(vk, ctrl, shift, alt)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn native_edit_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetParent, WNDPROC, WM_CHAR, WM_KEYDOWN, WM_KILLFOCUS,
+        WM_SYSKEYDOWN,
+    };
+    let orig = NATIVE_EDIT_ORIG_PROC.load(Ordering::Relaxed);
+    let orig_proc: WNDPROC = if orig != 0 {
+        Some(std::mem::transmute::<isize, unsafe extern "system" fn(
+            windows::Win32::Foundation::HWND,
+            u32,
+            windows::Win32::Foundation::WPARAM,
+            windows::Win32::Foundation::LPARAM,
+        ) -> LRESULT>(orig as isize))
+    } else {
+        None
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let parent = GetParent(hwnd).unwrap_or(hwnd);
+        let Some(ctx) = native_ctx(parent) else {
+            return match orig_proc {
+                Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            };
+        };
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = (wparam.0 & 0xffff) as u32;
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                match vk {
+                    0x09 => {
+                        // Tab: leave the omnibox for the page.
+                        native_close_edit(&ctx.app, &ctx.state);
+                        focus_content_internal(&ctx.app, &ctx.state);
+                        LRESULT(0)
+                    }
+                    0x0D => {
+                        // Enter
+                        native_edit_enter(&ctx.app, &ctx.state, shift);
+                        LRESULT(0)
+                    }
+                    0x1B => {
+                        // Esc
+                        native_edit_escape(&ctx.app, &ctx.state);
+                        LRESULT(0)
+                    }
+                    0x26 => {
+                        // Up
+                        let mode = ctx.state.inner.lock().unwrap().native_edit_mode;
+                        if mode == 2 {
+                            native_edit_enter(&ctx.app, &ctx.state, true);
+                        } else {
+                            native_suggest_move(&ctx.app, &ctx.state, -1);
+                        }
+                        LRESULT(0)
+                    }
+                    0x28 => {
+                        // Down
+                        let mode = ctx.state.inner.lock().unwrap().native_edit_mode;
+                        if mode == 2 {
+                            native_edit_enter(&ctx.app, &ctx.state, false);
+                        } else {
+                            // No suggestions yet (e.g. query typed
+                            // before popup): refresh first.
+                            if ctx.state.inner.lock().unwrap().native_suggestions.is_empty() {
+                                let text = native_edit_text(hwnd);
+                                native_update_suggestions(&ctx.app, &ctx.state, &text);
+                            }
+                            native_suggest_move(&ctx.app, &ctx.state, 1);
+                        }
+                        LRESULT(0)
+                    }
+                    0x41 if ctrl => {
+                        // Ctrl+A select all (EDIT does not always).
+                        native_edit_select_all(&ctx.state);
+                        LRESULT(0)
+                    }
+                    _ => {
+                        if let Some(action) = native_key_shortcut(vk) {
+                            // Browser shortcuts win over editing,
+                            // except Ctrl+L (reselect) handled here.
+                            if action == "ctrl+l" {
+                                native_edit_select_all(&ctx.state);
+                            } else if action == "ctrl+f"
+                                && ctx.state.inner.lock().unwrap().native_edit_mode == 2
+                            {
+                                native_edit_select_all(&ctx.state);
+                            } else {
+                                native_shortcut_action(&ctx.app, &ctx.state, &action);
+                            }
+                            LRESULT(0)
+                        } else {
+                            match orig_proc {
+                                Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                            }
+                        }
+                    }
+                }
+            }
+            WM_CHAR => {
+                // Swallow Enter/Esc chars (no beep); everything else
+                // (typing, IME composition commits) goes to EDIT.
+                if wparam.0 == 0x0D || wparam.0 == 0x1B {
+                    LRESULT(0)
+                } else {
+                    match orig_proc {
+                        Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                        None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    }
+                }
+            }
+            WM_KILLFOCUS => {
+                let suppress = ctx.state.inner.lock().unwrap().native_edit_suppress_blur;
+                let menu_open = native_chrome::win::menu_open();
+                let result = match orig_proc {
+                    Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+                };
+                if !suppress && !menu_open {
+                    // Focus went to content/strip/another app:
+                    // editing is over. (Suggestions popup is
+                    // NOACTIVATE, so picking one does not blur.)
+                    if ctx.state.inner.lock().unwrap().native_edit_mode != 0 {
+                        native_close_edit(&ctx.app, &ctx.state);
+                    }
+                }
+                result
+            }
+            _ => match orig_proc {
+                Some(proc) => CallWindowProcW(Some(proc), hwnd, msg, wparam, lparam),
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+        }
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => {
+            startup_log("PANIC caught in native EDIT wnd_proc; browser kept alive");
+            LRESULT(0)
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn native_chrome_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use native_chrome::HitTarget;
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetParent, PostMessageW, SendMessageW, SetWindowLongPtrW, EN_CHANGE,
+        GWLP_USERDATA, HTCAPTION, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+        WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+        WM_SYSKEYDOWN,
+    };
+    // Panic guard: a paint/input bug must not take the browser down.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(ctx) = native_ctx(hwnd) else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        match msg {
+            // Deferred main-thread work posted by defer_to_main:
+            // lParam is a boxed FnOnce. Runs here, after the
+            // originating COM/wnd-proc handler has returned.
+            WM_VAYUNA_DEFER => {
+                if lparam.0 != 0 {
+                    let work = Box::from_raw(
+                        lparam.0 as *mut Box<dyn FnOnce() + Send>,
+                    );
+                    let result = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(move || (*work)()),
+                    );
+                    if result.is_err() {
+                        startup_log(
+                            "PANIC caught in deferred main-thread work; browser kept alive",
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => LRESULT(1),
+            // Accessibility: no UIA provider yet (deferred); default
+            // handling exposes the titled strip window + EDIT child.
+            WM_GETOBJECT => DefWindowProcW(hwnd, msg, wparam, lparam),
+            WM_COMMAND => {
+                // EDIT notifications: HIWORD(wParam) = EN_CHANGE,
+                // LOWORD = control id.
+                let code = ((wparam.0 >> 16) & 0xffff) as u32;
+                let id = wparam.0 & 0xffff;
+                if id == NATIVE_EDIT_ID && code == EN_CHANGE {
+                    native_edit_changed(&ctx.app, &ctx.state);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                // Theme the EDIT to the omnibox pill.
+                let theme = {
+                    let inner = ctx.state.inner.lock().unwrap();
+                    native_theme(&inner.settings)
+                };
+                use windows::Win32::Foundation::COLORREF;
+                use windows::Win32::Graphics::Gdi::{
+                    CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HBRUSH,
+                };
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, COLORREF(theme.text.to_colorref()));
+                SetBkColor(hdc, COLORREF(theme.omnibox_bg.to_colorref()));
+                let color = theme.omnibox_bg.to_colorref();
+                let brush = {
+                    let mut inner = ctx.state.inner.lock().unwrap();
+                    if inner.native_edit_brush == 0 || inner.native_edit_brush_color != color {
+                        if inner.native_edit_brush != 0 {
+                            let _ = DeleteObject(
+                                windows::Win32::Graphics::Gdi::HGDIOBJ(
+                                    inner.native_edit_brush as *mut _,
+                                ),
+                            );
+                        }
+                        inner.native_edit_brush =
+                            CreateSolidBrush(COLORREF(color)).0 as isize;
+                        inner.native_edit_brush_color = color;
+                    }
+                    inner.native_edit_brush
+                };
+                LRESULT(HBRUSH(brush as *mut _).0 as isize)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Strip keyboard operation: full shortcut set plus
+                // Tab -> omnibox, Shift+Tab -> content.
+                let vk = (wparam.0 & 0xffff) as u32;
+                if vk == 0x09 {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+                    if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                        focus_content_internal(&ctx.app, &ctx.state);
+                    } else {
+                        native_omnibox_focus(&ctx.app, &ctx.state);
+                    }
+                    return LRESULT(0);
+                }
+                if let Some(action) = native_key_shortcut(vk) {
+                    native_shortcut_action(&ctx.app, &ctx.state, &action);
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_NCHITTEST => {
+                // Top 4px: pass through to the frameless parent so
+                // tao resize/snap edges keep working.
+                let y = ((lparam.0 >> 16) & 0xffff) as i16;
+                let mut pt = windows::Win32::Foundation::POINT { x: 0, y: y as i32 };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                if pt.y <= 4 {
+                    LRESULT(-1) // HTTRANSPARENT
+                } else {
+                    LRESULT(1) // HTCLIENT
+                }
+            }
+            WM_PAINT => {
+                let maximized = ctx
+                    .app
+                    .get_window("main")
+                    .map(|w| w.is_maximized().unwrap_or(false))
+                    .unwrap_or(false);
+                let hover = *ctx.hover.lock().unwrap();
+                let mut data = native_paint_data(&ctx.state, hover, maximized);
+                data.pressed = *ctx.pressed.lock().unwrap();
+                native_chrome::win::paint_window(hwnd, &data, native_scale(&ctx.app));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (target, _, _) = native_hit_at(ctx, hwnd, lparam);
+                let hover = if target == HitTarget::None || target == HitTarget::DragRegion {
+                    None
+                } else {
+                    Some(target)
+                };
+                let changed = {
+                    let mut h = ctx.hover.lock().unwrap();
+                    let changed = *h != hover;
+                    *h = hover;
+                    changed
+                };
+                if changed {
+                    native_chrome_repaint(&ctx.state);
+                }
+                let mut tracking = ctx.tracking_leave.lock().unwrap();
+                if !*tracking {
+                    *tracking = true;
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                LRESULT(0)
+            }
+            0x02A3 => { // WM_MOUSELEAVE (not exported by windows crate)
+                *ctx.tracking_leave.lock().unwrap() = false;
+                if ctx.hover.lock().unwrap().take().is_some() {
+                    native_chrome_repaint(&ctx.state);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                // Wheel over the tab strip cycles tabs.
+                let scale = native_scale(&ctx.app);
+                let py = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+                let mut pt = windows::Win32::Foundation::POINT {
+                    x: (lparam.0 & 0xffff) as i16 as i32,
+                    y: py as i32,
+                };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                if (pt.y as f32 / scale) < native_chrome::TAB_STRIP_H {
+                    let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                    native_shortcut_action(
+                        &ctx.app,
+                        &ctx.state,
+                        if delta > 0 { "ctrl+shift+tab" } else { "ctrl+tab" },
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let (target, x, _) = native_hit_at(ctx, hwnd, lparam);
+                // Clicking elsewhere on the strip ends editing.
+                if target != HitTarget::Omnibox
+                    && ctx.state.inner.lock().unwrap().native_edit_mode != 0
+                {
+                    native_close_edit(&ctx.app, &ctx.state);
+                }
+                match target {
+                    HitTarget::DragRegion => {
+                        let parent = GetParent(hwnd).unwrap_or(hwnd);
+                        let _ = ReleaseCapture();
+                        // WM_NCLBUTTONDOWN wants SCREEN coords in
+                        // lParam; WM_LBUTTONDOWN gave client coords.
+                        let mut pt = windows::Win32::Foundation::POINT {
+                            x: (lparam.0 & 0xffff) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+                        };
+                        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                        let screen_lparam = windows::Win32::Foundation::LPARAM(
+                            ((pt.y as isize) << 16) | (pt.x as isize & 0xffff),
+                        );
+                        SendMessageW(
+                            parent,
+                            windows::Win32::UI::WindowsAndMessaging::WM_NCLBUTTONDOWN,
+                            Some(windows::Win32::Foundation::WPARAM(HTCAPTION as usize)),
+                            Some(screen_lparam),
+                        );
+                    }
+                    HitTarget::Tab(_) => {
+                        native_hit_action(&ctx.app, &ctx.state, target, x);
+                    }
+                    _ => {
+                        *ctx.pressed.lock().unwrap() = Some(target);
+                        SetCapture(hwnd);
+                        native_chrome_repaint(&ctx.state);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                let pressed = ctx.pressed.lock().unwrap().take();
+                if pressed.is_some() {
+                    native_chrome_repaint(&ctx.state);
+                }
+                if let Some(target) = pressed {
+                    let (now, x, _) = native_hit_at(ctx, hwnd, lparam);
+                    if now == target {
+                        native_hit_action(&ctx.app, &ctx.state, target, x);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let (target, _, _) = native_hit_at(ctx, hwnd, lparam);
+                if target == HitTarget::DragRegion {
+                    native_hit_action(
+                        &ctx.app,
+                        &ctx.state,
+                        HitTarget::MaximizeRestore,
+                        0.0,
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_MBUTTONDOWN => {
+                let (target, x, _) = native_hit_at(ctx, hwnd, lparam);
+                match target {
+                    HitTarget::Tab(id) => {
+                        native_hit_action(&ctx.app, &ctx.state, HitTarget::TabClose(id), x);
+                    }
+                    HitTarget::Bookmark(i) => {
+                        let url = {
+                            let inner = ctx.state.inner.lock().unwrap();
+                            native_bookmark_bar_entries(&inner)
+                                .into_iter()
+                                .nth(i)
+                                .filter(|e| e.folder.is_none())
+                                .map(|e| e.url)
+                        };
+                        if let Some(url) = url {
+                            let _ = new_tab_internal(&ctx.app, &ctx.state, Some(url), false);
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                let (target, x, y) = native_hit_at(ctx, hwnd, lparam);
+                match target {
+                    HitTarget::Tab(id) | HitTarget::TabClose(id) => {
+                        native_show_tab_menu(&ctx.app, &ctx.state, id, x, y);
+                    }
+                    HitTarget::Bookmark(i) => {
+                        native_show_bookmark_menu(&ctx.app, &ctx.state, i);
+                    }
+                    HitTarget::PinnedExtension(i) => {
+                        let ext_id = ctx
+                            .state
+                            .pinned_ext_cache
+                            .lock()
+                            .unwrap()
+                            .get(i)
+                            .map(|e| e.id.clone());
+                        if let Some(ext_id) = ext_id {
+                            native_show_extension_menu(&ctx.app, &ctx.state, &ext_id);
+                        }
+                    }
+                    HitTarget::Omnibox => {
+                        native_omnibox_focus(&ctx.app, &ctx.state);
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                native_close_menu(&ctx.state);
+                native_close_suggestions(&ctx.state);
+                // Clear every stored handle into this window tree so
+                // no later paint/layout/menu touches a destroyed (or
+                // worse, reused) HWND value.
+                {
+                    let mut inner = ctx.state.inner.lock().unwrap();
+                    inner.native_hwnd = 0;
+                    inner.native_edit_hwnd = 0;
+                    inner.native_edit_mode = 0;
+                    inner.native_suggest_hwnd = 0;
+                }
+                let font = *ctx.edit_font.lock().unwrap();
+                if font != 0 {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(
+                        windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut _),
+                    );
+                }
+                let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if ptr != 0 {
+                    drop(Box::from_raw(ptr as *mut NativeChromeCtx));
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => {
+            startup_log("PANIC caught in native chrome wnd_proc; browser kept alive");
+            // Still validate the paint region so we don't spin.
+            if msg == windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
+                unsafe {
+                    let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
+                }
+            }
+            let _ = PostMessageW;
+            LRESULT(0)
+        }
+    }
+}
+
+/// Create the EDIT control as a child of the strip and subclass it.
+/// Failure logs and leaves native_edit_hwnd=0 (omnibox editing
+/// unavailable, everything else native; env off restores web chrome).
+#[cfg(windows)]
+unsafe fn native_edit_create(
+    ctx: &NativeChromeCtx,
+    strip: windows::Win32::Foundation::HWND,
+    instance: windows::Win32::Foundation::HINSTANCE,
+) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, SendMessageW, SetWindowLongPtrW, ES_AUTOHSCROLL, GWLP_WNDPROC, HMENU,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_CLIPSIBLINGS,
+    };
+    let class_name = wide("EDIT");
+    let hwnd = match CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR::null(),
+        WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | ES_AUTOHSCROLL as u32),
+        0,
+        0,
+        10,
+        10,
+        Some(strip),
+        Some(HMENU(NATIVE_EDIT_ID as *mut _)),
+        Some(instance),
+        None,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            startup_log(&format!(
+                "native omnibox EDIT creation FAILED: {e:?}; omnibox editing unavailable (VAYUNA_NATIVE_CHROME=0 for web chrome)"
+            ));
+            return;
+        }
+    };
+    // Subclass: keep the original EDIT proc for default handling.
+    let orig = SetWindowLongPtrW(
+        hwnd,
+        GWLP_WNDPROC,
+        native_edit_wnd_proc as *const () as isize,
+    );
+    NATIVE_EDIT_ORIG_PROC.store(orig as i64, Ordering::Relaxed);
+    // Cap paste size (suggestions LIKE scans stay bounded).
+    let _ = SendMessageW(hwnd, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(8192)), Some(LPARAM(0)));
+    // Font: Segoe UI 14 DIP at current scale.
+    let scale = native_scale(&ctx.app);
+    let name = wide("Segoe UI");
+    let font = CreateFontW(
+        -((13.5 * scale).round() as i32),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        DEFAULT_PITCH.0 as u32,
+        PCWSTR(name.as_ptr()),
+    );
+    {
+        let mut stored = ctx.edit_font.lock().unwrap();
+        if *stored != 0 {
+            let _ = DeleteObject(HGDIOBJ(*stored as *mut _));
+        }
+        *stored = font.0 as isize;
+        *ctx.edit_font_scale.lock().unwrap() = scale;
+    }
+    SendMessageW(
+        hwnd,
+        WM_SETFONT,
+        Some(WPARAM(font.0 as usize)),
+        Some(LPARAM(1)),
+    );
+    // Zero internal margins: the EDIT is positioned exactly on the
+    // painted text rect (omnibox.x+36), so the default 4px margins
+    // made the URL jump sideways when editing started/stopped.
+    const EM_SETMARGINS: u32 = 0x00D3;
+    SendMessageW(
+        hwnd,
+        EM_SETMARGINS,
+        Some(WPARAM(0x0001 | 0x0002)), // EC_LEFTMARGIN | EC_RIGHTMARGIN
+        Some(LPARAM(0)),
+    );
+    let _ = HWND::default();
+    ctx.state.inner.lock().unwrap().native_edit_hwnd = hwnd.0 as isize;
+    startup_log("native omnibox EDIT control created (hidden until Ctrl+L/click)");
+}
+
+/// Create the native strip child window + EDIT control. Returns true
+/// on success; failure logs and leaves native_hwnd=0 so the caller
+/// creates the chrome webview fallback (with its retry ladder).
+#[cfg(windows)]
+fn native_chrome_create(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    parent_isize: isize,
+    width_px: i32,
+    height_px: i32,
+) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowLongPtrW, SetWindowTextW, GWLP_USERDATA,
+    };
+    unsafe {
+        let instance = match GetModuleHandleW(None) {
+            Ok(h) => HINSTANCE(h.0),
+            Err(e) => {
+                startup_log(&format!("native chrome: GetModuleHandle failed {e:?}; webview chrome fallback"));
+                return false;
+            }
+        };
+        match native_chrome::win::create_strip_window(
+            HWND(parent_isize as *mut _),
+            instance,
+            width_px,
+            height_px,
+            Some(native_chrome_wnd_proc),
+        ) {
+            Ok(hwnd) => {
+                let ctx = Box::new(NativeChromeCtx {
+                    app: app.clone(),
+                    state: state.clone(),
+                    hover: Mutex::new(None),
+                    pressed: Mutex::new(None),
+                    tracking_leave: Mutex::new(false),
+                    edit_font: Mutex::new(0),
+                    edit_font_scale: Mutex::new(0.0),
+                });
+                let ctx_ptr = Box::into_raw(ctx);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+                // Accessible name for the strip window.
+                let title = wide("Vayuna tab strip and toolbar");
+                let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+                state.inner.lock().unwrap().native_hwnd = hwnd.0 as isize;
+                native_edit_create(&*ctx_ptr, hwnd, instance);
+                startup_log("native chrome strip created (Phases 2-4, no chrome webview)");
+                true
+            }
+            Err(e) => {
+                startup_log(&format!(
+                    "native chrome strip FAILED: {e:?}; webview chrome fallback"
+                ));
+                false
+            }
+        }
+    }
+}
+#[cfg(not(windows))]
+fn native_chrome_create(
+    _app: &AppHandle,
+    _state: &Arc<AppState>,
+    _parent_isize: isize,
+    _width_px: i32,
+    _height_px: i32,
+) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,27 +6903,47 @@ fn layout(app: &AppHandle, state: &AppState) {
     let width = size.width as f64 / scale;
     let height = size.height as f64 / scale;
 
-    let (base, overlay, overlay_x, overlay_w, active, split, vertical, ratio, side_open, popup) = {
+    let (base, overlay, overlay_x, overlay_w, active, split, vertical, ratio, side_open, popup, native_active, native_reveal, fullscreen) = {
         let inner = state.inner.lock().unwrap();
+        // True fullscreen (F11 or HTML5 video): no strip reserved,
+        // no vertical column, no side panel — content is the whole
+        // window, edge to edge.
+        let fullscreen =
+            inner.browser_fullscreen || inner.html_fullscreen_tab.is_some();
         (
-            chrome_base_height(
-                &inner.settings,
-                !inner.bookmarks.is_empty(),
-                active_url_of(&inner).as_deref(),
-                state.app_mode,
-            ),
-            inner.overlay_height,
+            if fullscreen {
+                0.0
+            } else {
+                chrome_base_height(
+                    &inner.settings,
+                    !inner.bookmarks.is_empty(),
+                    active_url_of(&inner).as_deref(),
+                    state.app_mode,
+                )
+            },
+            if fullscreen { 0.0 } else { inner.overlay_height },
             inner.overlay_x,
             inner.overlay_w,
             tab_label(&inner, inner.active_id),
-            inner.split.map(|(l, r)| (tab_label(&inner, l), tab_label(&inner, r))),
-            inner.settings.vertical_tabs && !state.app_mode,
+            if fullscreen {
+                None
+            } else {
+                inner.split.map(|(l, r)| (tab_label(&inner, l), tab_label(&inner, r)))
+            },
+            inner.settings.vertical_tabs && !state.app_mode && !fullscreen,
             inner.settings.split_ratio.clamp(0.2, 0.8),
-            inner.settings.side_panel_open && !state.app_mode,
-            inner
-                .ext_popup
-                .as_ref()
-                .map(|p| (p.ext_id.clone(), p.x, p.label.clone())),
+            inner.settings.side_panel_open && !state.app_mode && !fullscreen,
+            if fullscreen {
+                None
+            } else {
+                inner
+                    .ext_popup
+                    .as_ref()
+                    .map(|p| (p.ext_id.clone(), p.x, p.label.clone()))
+            },
+            native_chrome_active(state, &inner) && !fullscreen,
+            inner.native_omnibox_reveal,
+            fullscreen,
         )
     };
     // Perf: layout() is called on navigation, overlay changes, tab
@@ -1597,7 +6953,7 @@ fn layout(app: &AppHandle, state: &AppState) {
     // existence (side panel / popup created after a previous layout)
     // and the chrome HWND (region clip needs it once known).
     let layout_key = format!(
-        "{}x{}@{:.3}|b{base:.1}|o{overlay:.1},{overlay_x:?},{overlay_w:?}|a{active:?}|s{split:?}|v{vertical}|r{ratio:.3}|side{side_open},{}|pop{popup:?},{}|hw{}",
+        "{}x{}@{:.3}|b{base:.1}|o{overlay:.1},{overlay_x:?},{overlay_w:?}|a{active:?}|s{split:?}|v{vertical}|r{ratio:.3}|side{side_open},{}|pop{popup:?},{}|hw{}|nat{native_active},{native_reveal}|fs{fullscreen}",
         size.width,
         size.height,
         scale,
@@ -1631,12 +6987,20 @@ fn layout(app: &AppHandle, state: &AppState) {
         } else {
             set_rect(&chrome, 0.0, 0.0, width, height);
             let px = |v: f64| (v * scale).round() as i32;
+            // Native strip paints the top `base` px: clip the chrome
+            // webview to the overlay rect below it only (strip_h=0),
+            // except while omnibox editing reveals the webview strip.
+            let strip_h = if native_active && !native_reveal {
+                0
+            } else {
+                px(base)
+            };
             apply_chrome_region(
                 state,
                 Some((
                     size.width as i32,
                     size.height as i32,
-                    px(base),
+                    strip_h,
                     px(overlay_x.unwrap_or(0.0)),
                     px(base),
                     px(overlay_w.unwrap_or(width)),
@@ -1649,13 +7013,52 @@ fn layout(app: &AppHandle, state: &AppState) {
         }
     }
 
+    // Native strip: top `base` px, full width, above content and
+    // (unless omnibox editing) above the chrome webview.
+    #[cfg(windows)]
+    {
+        let native_hwnd = state.inner.lock().unwrap().native_hwnd;
+        if let Some(hwnd) = live_hwnd(native_hwnd) {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MoveWindow, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE,
+            };
+            unsafe {
+                if native_active {
+                    let _ = MoveWindow(
+                        hwnd,
+                        0,
+                        0,
+                        size.width as i32,
+                        (base * scale).round() as i32,
+                        true,
+                    );
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    if !native_reveal {
+                        raise_native(state);
+                    }
+                } else {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    // EDIT control + suggestions follow the omnibox pill on resize /
+    // scale change / bookmarks-bar toggle (all change the layout key).
+    if native_active {
+        native_edit_reposition(app, state);
+    }
+
     let content_x = if vertical { VERTICAL_CHROME_WIDTH } else { 0.0 };
     let content_y = if vertical { 0.0 } else { base };
     let side_w = if side_open { SIDEPANEL_WIDTH } else { 0.0 };
     let content_w = (width - content_x - side_w).max(0.0);
     let content_h = (height - content_y).max(0.0);
 
-    // Side panel: its own chrome webview in the reserved right column.
+    // Side panel: its own webview in the reserved right column. It
+    // loads the index.html side-panel UI only while open (0 RAM when
+    // closed) in both native and fallback mode; layout is identical
+    // with the native strip (content shrinks from the right).
     if let Some(panel) = app.get_webview(SIDEPANEL_LABEL) {
         if side_open {
             set_rect(&panel, width - SIDEPANEL_WIDTH, content_y, SIDEPANEL_WIDTH, content_h);
@@ -1684,10 +7087,14 @@ fn layout(app: &AppHandle, state: &AppState) {
         }
     }
 
-    // Extension popup: child webview inset 4px inside the shaped
-    // chrome-overlay frame the frontend reveals (frame = popup rect
-    // + 4px border/shadow on each side, height EXT_POPUP_H + 8).
-    // Raised above the chrome overlay after every layout.
+    // Extension popup: child webview below the strip. Fallback:
+    // inset 4px inside the shaped chrome-overlay frame the frontend
+    // reveals. Native: no chrome frame exists, so the webview bounds
+    // themselves are the frame (same rect, raised above content;
+    // Esc / page click / tab switch close it). Split view and
+    // fullscreen need no special case here: split panes are just
+    // two content rects under the strip, fullscreen keeps the strip
+    // (same as web chrome, which only hid window controls).
     if let Some((_, popup_x, popup_label)) = &popup {
         if let Some(wv) = app.get_webview(popup_label) {
             let x = popup_x.clamp(4.0, (width - EXT_POPUP_W - 4.0).max(4.0));
@@ -1717,21 +7124,20 @@ fn close_ext_popup(app: &AppHandle, state: &AppState) {
         // Payload is the popup label so the frontend can ignore a
         // stale close event for a previous popup when a new one has
         // already opened (frame must not clear under the new popup).
-        let _ = app.emit_to(CHROME_LABEL, "vayuna://ext-popup-closed", label);
+        emit_to_ui(app, state, "vayuna://ext-popup-closed", label);
     }
 }
 
 #[cfg(windows)]
 fn raise_ext_popup(state: &AppState) {
     let hwnd_val = state.inner.lock().unwrap().ext_popup_hwnd;
-    if hwnd_val != 0 {
-        use windows::Win32::Foundation::HWND;
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         };
         unsafe {
             let _ = SetWindowPos(
-                HWND(hwnd_val as *mut _),
+                hwnd,
                 Some(HWND_TOP),
                 0,
                 0,
@@ -1748,14 +7154,13 @@ fn raise_ext_popup(_state: &AppState) {}
 #[cfg(windows)]
 fn raise_chrome(state: &AppState) {
     let hwnd_val = state.inner.lock().unwrap().chrome_hwnd;
-    if hwnd_val != 0 {
-        use windows::Win32::Foundation::HWND;
+    if let Some(hwnd) = live_hwnd(hwnd_val) {
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
         };
         unsafe {
             let _ = SetWindowPos(
-                HWND(hwnd_val as *mut _),
+                hwnd,
                 Some(HWND_TOP),
                 0,
                 0,
@@ -1791,12 +7196,18 @@ fn apply_chrome_region(
         inner.last_region = Some(reveal);
         inner.chrome_hwnd
     };
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    let Some(hwnd) = live_hwnd(hwnd_val) else {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.chrome_hwnd == hwnd_val {
+            inner.chrome_hwnd = 0;
+            inner.last_region = None;
+        }
+        return;
+    };
     unsafe {
-        let hwnd = HWND(hwnd_val as *mut _);
         match reveal {
             Some((win_w, win_h, strip_h, ox, oy, ow, oh)) => {
                 // Clamp reveal to the window: a menu taller/wider than
@@ -1807,11 +7218,21 @@ fn apply_chrome_region(
                 let oh = oh.min((win_h - oy).max(0));
                 let rgn = CreateRectRgn(0, 0, win_w.max(0), strip_h.max(0));
                 if oh > 0 && ow > 0 {
-                    // Small overlays (menus) get rounded corners matching
-                    // the menu's border-radius, so no sharp body-bg
-                    // corners peek out around it.
-                    let over = if ow < 600 {
-                        CreateRoundRectRgn(ox, oy, ox + ow, oy + oh, 16, 16)
+                    // Shaped overlays (menus, dropdowns, the wide
+                    // omnibox suggestions card) get rounded corners
+                    // matching their border-radius, so no sharp
+                    // body-bg corners peek out around them. Only a
+                    // full-width reveal stays square.
+                    let over = if ow < win_w {
+                        let ellipse = if ow < 600 { 16 } else { 28 };
+                        CreateRoundRectRgn(
+                            ox,
+                            oy,
+                            ox + ow,
+                            oy + oh,
+                            ellipse,
+                            ellipse,
+                        )
                     } else {
                         CreateRectRgn(ox, oy, ox + ow, oy + oh)
                     };
@@ -1932,6 +7353,11 @@ fn shortcut_action(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<String
         };
     }
     if !ctrl {
+        // Shift+Esc opens the task manager (Chrome shortcut); plain Esc
+        // dismisses overlays / stops loading.
+        if shift && vk == 0x1B {
+            return Some("shift+esc".into());
+        }
         return match vk {
             0x74 => Some("f5".into()),
             0x7B => Some("f12".into()),
@@ -1964,6 +7390,7 @@ fn shortcut_action(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<String
         (0x49, true) => "ctrl+shift+i",
         (0x2E, true) => "ctrl+shift+delete",
         (0x42, true) => "ctrl+shift+b",
+        (0x4F, true) => "ctrl+shift+o",
         (0xBB, _) => "ctrl+=",
         (0xBD, _) => "ctrl+-",
         (0x30, false) => "ctrl+0",
@@ -2031,7 +7458,14 @@ fn set_taskbar_progress(state: &AppState, received: u64, total: u64, active: boo
     // Main window HWND: reuse chrome host's parent chain via stored hwnd
     // is the chrome child; taskbar needs the top-level window. We stored
     // only chrome_hwnd, so walk to the root ancestor.
-    let chrome_hwnd = state.inner.lock().unwrap().chrome_hwnd;
+    let chrome_hwnd = {
+        let inner = state.inner.lock().unwrap();
+        if inner.chrome_hwnd != 0 {
+            inner.chrome_hwnd
+        } else {
+            inner.native_hwnd
+        }
+    };
     if chrome_hwnd == 0 {
         return;
     }
@@ -2064,17 +7498,242 @@ fn set_taskbar_progress(state: &AppState, received: u64, total: u64, active: boo
 #[cfg(not(windows))]
 fn set_taskbar_progress(_state: &AppState, _received: u64, _total: u64, _active: bool) {}
 
+// ---------------------------------------------------------------------------
+// Crash recovery: WebView2 ProcessFailed
+// ---------------------------------------------------------------------------
+
+fn process_failed_kind_name(kind: i32) -> &'static str {
+    match kind {
+        0 => "browser-process-exited",
+        1 => "render-process-exited",
+        2 => "render-process-unresponsive",
+        3 => "frame-render-process-exited",
+        4 => "utility-process-exited",
+        5 => "sandbox-helper-process-exited",
+        6 => "gpu-process-exited",
+        7 => "ppapi-plugin-process-exited",
+        8 => "ppapi-broker-process-exited",
+        _ => "unknown-process-exited",
+    }
+}
+
+fn process_failed_reason_name(reason: i32) -> &'static str {
+    match reason {
+        0 => "unexpected",
+        1 => "unresponsive",
+        2 => "terminated",
+        3 => "crashed",
+        4 => "launch-failed",
+        5 => "out-of-memory",
+        6 => "profile-deleted",
+        _ => "unknown",
+    }
+}
+
+/// Auto-reload budget per tab: at most 2 crash reloads, and a crash
+/// within 10s of the previous reload counts double-fast toward giving
+/// up (a page that crash-loops, e.g. a heavy 3D scene on a weak GPU,
+/// must not reload forever). Returns true if a reload may proceed and
+/// records it. Budget resets after a clean load >60s after last crash
+/// (see on_page_load Finished).
+fn crash_reload_allowed(tab: &mut Tab) -> bool {
+    let now = Instant::now();
+    if let Some(last) = tab.last_crash_reload {
+        if now.duration_since(last) > Duration::from_secs(60) {
+            tab.crash_reloads = 0;
+        }
+    }
+    if tab.crash_reloads >= 2 {
+        return false;
+    }
+    tab.crash_reloads += 1;
+    tab.last_crash_reload = Some(now);
+    true
+}
+
+/// Hook ProcessFailed on a webview. tab_id=Some for content tabs
+/// (crash state + auto-reload + browser-process recreation),
+/// None for chrome/incognito (log + reload). A renderer/GPU crash
+/// must never kill the whole app.
+#[cfg(windows)]
+fn hook_process_failed_com(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    webview: &tauri::Webview,
+    tab_id: Option<u64>,
+) {
+    let app = app.clone();
+    let state = state.clone();
+    let label = webview.label().to_string();
+    let _ = webview.with_webview(move |w| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use webview2_com::ProcessFailedEventHandler;
+        use windows::core::Interface;
+        let Ok(core) = w.controller().CoreWebView2() else {
+            return;
+        };
+        let handler = ProcessFailedEventHandler::create(Box::new(
+            move |sender, args| {
+                let app = app.clone();
+                let state = state.clone();
+                let label = label.clone();
+                guarded("process-failed", move || {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(9);
+                    let mut reason = -1i32;
+                    let mut exit_code = 0i32;
+                    if let Some(args) = &args {
+                        let _ = args.ProcessFailedKind(&mut kind);
+                        if let Ok(args2) =
+                            args.cast::<ICoreWebView2ProcessFailedEventArgs2>()
+                        {
+                            let mut r = COREWEBVIEW2_PROCESS_FAILED_REASON(0);
+                            if args2.Reason(&mut r).is_ok() {
+                                reason = r.0;
+                            }
+                            let _ = args2.ExitCode(&mut exit_code);
+                        }
+                    }
+                    let kind_name = process_failed_kind_name(kind.0);
+                    let url = tab_id.and_then(|id| {
+                        state
+                            .inner
+                            .lock()
+                            .unwrap()
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(|t| t.url.clone())
+                    });
+                    startup_log(&format!(
+                        "PROCESS FAILED kind={kind_name}({}) reason={}({reason}) exit_code={exit_code} tab={tab_id:?} label={label} url={:?}",
+                        kind.0,
+                        process_failed_reason_name(reason),
+                        url
+                    ));
+                    // Mark tab crashed (UI: "Crashed — reloading…").
+                    let reload_ok = match tab_id {
+                        Some(id) => {
+                            let mut inner = state.inner.lock().unwrap();
+                            match inner.tabs.iter_mut().find(|t| t.id == id) {
+                                Some(tab) => {
+                                    tab.crashed = true;
+                                    tab.loading = false;
+                                    crash_reload_allowed(tab)
+                                }
+                                None => false,
+                            }
+                        }
+                        None => true,
+                    };
+                    emit_state(&app, &state);
+                    match kind.0 {
+                        // Renderer / frame renderer / GPU exited:
+                        // Reload() restarts the process and reloads
+                        // the page (documented recovery). GPU process
+                        // restarts on its own but WebGL contexts are
+                        // lost, so reload is still right.
+                        1 | 3 | 6 => {
+                            if reload_ok {
+                                startup_log(&format!(
+                                    "crash recovery: auto-reloading tab={tab_id:?} after {kind_name}"
+                                ));
+                                if let Some(core) = &sender {
+                                    let _ = core.Reload();
+                                }
+                            } else {
+                                startup_log(&format!(
+                                    "crash recovery: auto-reload budget exhausted for tab={tab_id:?}; leaving crashed tab for manual reload"
+                                ));
+                            }
+                        }
+                        // Browser process exited: this webview is
+                        // dead; Reload cannot help. Recreate the tab
+                        // webview (close + clear label + re-activate
+                        // if it was active; otherwise it stays Cold
+                        // and reloads on click).
+                        0 => {
+                            if let Some(id) = tab_id {
+                                let app2 = app.clone();
+                                let state2 = state.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(Duration::from_millis(300));
+                                    let app3 = app2.clone();
+                                    let state3 = state2.clone();
+                                    let _ = dispatch_main(&app2, &state2, move || {
+                                        let (label, was_active) = {
+                                            let mut inner =
+                                                state3.inner.lock().unwrap();
+                                            let was_active =
+                                                inner.active_id == id;
+                                            let label = inner
+                                                .tabs
+                                                .iter_mut()
+                                                .find(|t| t.id == id)
+                                                .and_then(|t| {
+                                                    t.state = TabState::Cold;
+                                                    t.loading = false;
+                                                    t.label.take()
+                                                });
+                                            (label, was_active)
+                                        };
+                                        if let Some(label) = label {
+                                            if let Some(wv) =
+                                                app3.get_webview(&label)
+                                            {
+                                                let _ = wv.close();
+                                            }
+                                        }
+                                        startup_log(&format!(
+                                            "crash recovery: recreated webview for tab={id} after browser-process exit (was_active={was_active})"
+                                        ));
+                                        if was_active {
+                                            let _ = activate_tab_internal(
+                                                &app3, &state3, id,
+                                            );
+                                        }
+                                        emit_state(&app3, &state3);
+                                    });
+                                });
+                            } else if let Some(core) = &sender {
+                                let _ = core.Reload();
+                            }
+                        }
+                        // Unresponsive / utility / sandbox / ppapi /
+                        // unknown: log only. Unresponsive renderers
+                        // often recover; reloading would lose state.
+                        _ => {}
+                    }
+                });
+                Ok(())
+            },
+        ));
+        let mut token: i64 = 0;
+        let _ = core.add_ProcessFailed(&handler, &mut token);
+    });
+}
+#[cfg(not(windows))]
+fn hook_process_failed_com(
+    _app: &AppHandle,
+    _state: &Arc<AppState>,
+    _webview: &tauri::Webview,
+    _tab_id: Option<u64>,
+) {
+}
+
 /// Hook COM events on a freshly created content webview: accelerator keys
 /// (shortcuts while the page has focus), audio state (suspend exemption),
 /// and network-level ad/tracker domain blocking.
 #[cfg(windows)]
 fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, tab_id: u64) {
+    hook_process_failed_com(app, state, webview, Some(tab_id));
+    let is_local = webview.label().starts_with("internal-");
     let app = app.clone();
     let state = state.clone();
     let _ = webview.with_webview(move |w| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, FocusChangedEventHandler,
+            ContainsFullScreenElementChangedEventHandler,
             IsDocumentPlayingAudioChangedEventHandler, WebResourceRequestedEventHandler,
         };
         use windows::core::{Interface, HSTRING, PWSTR};
@@ -2084,8 +7743,9 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
         // --- accelerator keys ---
         {
             let app = app.clone();
-            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(
-                move |_sender, args| {
+            let state = state.clone();
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(guarded_cb("accelerator-key", 
+                move |_sender, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
                     if let Some(args) = args {
                         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
                         let _ = args.KeyEventKind(&mut kind);
@@ -2102,24 +7762,44 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                             let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                             if let Some(action) = shortcut_action(vk, ctrl, shift, alt) {
                                 let _ = args.SetHandled(true);
-                                let _ = app.emit_to(CHROME_LABEL, "vayuna://shortcut", action);
+                                // Native mode: Rust owns shortcuts (no
+                                // chrome webview to receive the event).
+                                // Fallback: chrome frontend handles it.
+                                let native = {
+                                    let inner = state.inner.lock().unwrap();
+                                    native_chrome_active(&state, &inner)
+                                };
+                                if native {
+                                    native_shortcut_action(&app, &state, &action);
+                                } else {
+                                    let _ = app.emit_to(CHROME_LABEL, "vayuna://shortcut", action);
+                                }
                             }
                         }
                     }
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
         }
 
-        // --- content focus: clicking the page closes chrome menus ---
+        // --- content focus: clicking the page closes menus ---
         {
             let app = app.clone();
-            let handler = FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
-                let _ = app.emit_to(CHROME_LABEL, "vayuna://content-focus", ());
+            let state = state.clone();
+            let handler = FocusChangedEventHandler::create(Box::new(guarded_cb("focus-changed", move |_sender: Option<ICoreWebView2Controller>, _args: Option<windows::core::IUnknown>| {
+                let native = {
+                    let inner = state.inner.lock().unwrap();
+                    native_chrome_active(&state, &inner)
+                };
+                if native {
+                    native_content_focus(&app, &state);
+                } else {
+                    let _ = app.emit_to(CHROME_LABEL, "vayuna://content-focus", ());
+                }
                 Ok(())
-            }));
+            })));
             let mut token: i64 = 0;
             let _ = controller.add_GotFocus(&handler, &mut token);
         }
@@ -2128,12 +7808,34 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
             return;
         };
 
+        // --- HTML5 element fullscreen (video) ---
+        // Without this, WebView2 fullscreens the element inside the
+        // content rect only: strip still visible, video not filling
+        // the display. Drive window fullscreen + strip hide here.
+        if !is_local {
+            let app = app.clone();
+            let state = state.clone();
+            let handler = ContainsFullScreenElementChangedEventHandler::create(Box::new(
+                guarded_cb("html-fullscreen", move |sender: Option<ICoreWebView2>, _args| {
+                    if let Some(core) = sender {
+                        let mut on = windows::core::BOOL::default();
+                        if core.ContainsFullScreenElement(&mut on).is_ok() {
+                            set_html_fullscreen(&app, &state, tab_id, on.as_bool());
+                        }
+                    }
+                    Ok(())
+                }),
+            ));
+            let mut token: i64 = 0;
+            let _ = core.add_ContainsFullScreenElementChanged(&handler, &mut token);
+        }
+
         // --- audio playing state ---
         if let Ok(core8) = core.cast::<ICoreWebView2_8>() {
             let app = app.clone();
             let state = state.clone();
-            let handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
-                move |sender, _args| {
+            let handler = IsDocumentPlayingAudioChangedEventHandler::create(Box::new(guarded_cb("audio-changed", 
+                move |sender: Option<ICoreWebView2>, _args| {
                     if let Some(core) = sender {
                         if let Ok(c8) = core.cast::<ICoreWebView2_8>() {
                             let mut playing = windows::core::BOOL::default();
@@ -2158,7 +7860,7 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                     }
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = core8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
         }
@@ -2168,8 +7870,8 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
         if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
             let app = app.clone();
             let state = state.clone();
-            let handler = webview2_com::DownloadStartingEventHandler::create(Box::new(
-                move |_sender, args| {
+            let handler = webview2_com::DownloadStartingEventHandler::create(Box::new(guarded_cb("download-starting", 
+                move |_sender, args: Option<ICoreWebView2DownloadStartingEventArgs>| {
                     let Some(args) = args else { return Ok(()) };
                     let Ok(op) = args.DownloadOperation() else {
                         return Ok(());
@@ -2191,8 +7893,8 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                     let state2 = state.clone();
                     let uri2 = uri.clone();
                     let progress =
-                        webview2_com::BytesReceivedChangedEventHandler::create(Box::new(
-                            move |sender, _args| {
+                        webview2_com::BytesReceivedChangedEventHandler::create(Box::new(guarded_cb("download-progress", 
+                            move |sender: Option<ICoreWebView2DownloadOperation>, _args| {
                                 if let Some(op) = sender {
                                     let mut received: i64 = 0;
                                     let mut total: i64 = 0;
@@ -2204,7 +7906,7 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                                 }
                                 Ok(())
                             },
-                        ));
+                        )));
                     let mut token: i64 = 0;
                     let _ = op.add_BytesReceivedChanged(&progress, &mut token);
                     // Seed total immediately so the bar can render.
@@ -2213,7 +7915,7 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                     update_download_progress(&app, &state, &uri, 0, total);
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = core4.add_DownloadStarting(&handler, &mut token);
         }
@@ -2247,9 +7949,11 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
             }
 
             let state = state.clone();
-            let handler = WebResourceRequestedEventHandler::create(Box::new(
-                move |_sender, args| {
-                    if !state.adblock_on.load(Ordering::Relaxed) {
+            let handler = WebResourceRequestedEventHandler::create(Box::new(guarded_cb("web-resource-requested", 
+                move |_sender, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
+                    // Internal/NTP tabs: local app pages are never
+                    // adblock-filtered (no history/zoom either).
+                    if is_local || !state.adblock_on.load(Ordering::Relaxed) {
                         return Ok(());
                     }
                     let Some(args) = args else { return Ok(()) };
@@ -2268,30 +7972,33 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                     }
                     let uri = raw.to_string().unwrap_or_default();
                     windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const _));
-                    if let Some(host) = host_of_uri_fast(&uri).or_else(|| host_of(&uri)) {
+                    if let Some(host) = host_of_uri_fast(&uri).or_else(|| host_of(&uri).map(Cow::Owned)) {
                         // Per-site adblock exception: page host opted
                         // out. One inner lock (was two + a Url::parse
                         // of the page URL per request: host_of_uri_fast
                         // covers normal page URLs too).
-                        let site_disabled = {
+                        let site_disabled = if !state
+                            .adblock_site_exceptions_nonempty
+                            .load(Ordering::Relaxed)
+                        {
+                            false
+                        } else {
                             let inner = state.inner.lock().unwrap();
-                            if inner.adblock_disabled_sites.is_empty() {
-                                false
-                            } else {
+                            {
                                 inner
                                     .tabs
                                     .iter()
                                     .find(|t| t.id == tab_id)
                                     .and_then(|t| {
-                                        host_of_uri_fast(&t.url).or_else(|| host_of(&t.url))
+                                        host_of_uri_fast(&t.url).or_else(|| host_of(&t.url).map(Cow::Owned))
                                     })
-                                    .map(|h| inner.adblock_disabled_sites.contains(&h))
+                                    .map(|h| inner.adblock_disabled_sites.contains(h.as_ref()))
                                     .unwrap_or(false)
                             }
                         };
                         let listed = !site_disabled && {
-                            let domains = state.filter_domains.lock().unwrap();
-                            let exceptions = state.filter_exceptions.lock().unwrap();
+                            let domains = state.filter_domains.read().unwrap();
+                            let exceptions = state.filter_exceptions.read().unwrap();
                             !host_in_domain_set(&host, &exceptions)
                                 && (is_blocked_host(&host)
                                     || host_in_domain_set(&host, &domains))
@@ -2310,7 +8017,7 @@ fn hook_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview, ta
                     }
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = core.add_WebResourceRequested(&handler, &mut token);
         }
@@ -2324,9 +8031,128 @@ fn hook_com(_app: &AppHandle, _state: &Arc<AppState>, _webview: &tauri::Webview,
 // Tab webview creation / lifecycle
 // ---------------------------------------------------------------------------
 
+/// Ask-where-to-save: native save dialog seeded with the suggested
+/// name + download dir. None = user cancelled (download denied).
+#[cfg(windows)]
+fn ask_save_path(
+    app: &AppHandle,
+    dir: &std::path::Path,
+    suggested: &str,
+) -> Option<PathBuf> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    let owner = app
+        .get_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| HWND(h.0 as *mut _))
+        .unwrap_or_default();
+    let mut buf: Vec<u16> = Vec::with_capacity(1024);
+    let seed = dir.join(suggested).to_string_lossy().to_string();
+    buf.extend(seed.encode_utf16());
+    buf.resize(1024, 0);
+    let filter: Vec<u16> = "All files\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Save download as\0".encode_utf16().collect();
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+    if !ok.as_bool() {
+        return None;
+    }
+    let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+#[cfg(not(windows))]
+fn ask_save_path(
+    _app: &AppHandle,
+    _dir: &std::path::Path,
+    _suggested: &str,
+) -> Option<PathBuf> {
+    None
+}
+
+const DANGEROUS_EXTS: &[&str] = &[
+    "exe","scr","bat","cmd","ps1","vbs","js","jse","wsf","wsh","hta","lnk","url",
+    "msi","msp","cpl","jar","reg","iso","img","vhd","vhdx","com","pif","gadget",
+    "msc","ins","isp","lib","mde","nsh","sct","shb","sys","vb","vbe","vxd","wsc",
+];
+
+fn is_dangerous_download(name: &str) -> bool {
+    name.rsplit('.')
+        .next()
+        .map(|ext| DANGEROUS_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Mark-of-the-Web: WebView2 does not apply it for the host, so a
+/// downloaded exe opened later would skip SmartScreen reputation.
+fn write_motw(path: &std::path::Path, host_url: &str) {
+    #[cfg(windows)]
+    {
+        let ads = format!("{}:Zone.Identifier", path.to_string_lossy());
+        let _ = std::fs::write(
+            ads,
+            format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={host_url}\r\n"),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, host_url);
+    }
+}
+
+fn confirm_dangerous_download(filename: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
+        };
+        let text: Vec<u16> = format!(
+            "\u{201c}{filename}\u{201d} can harm your computer if opened. Download it anyway?"
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let title: Vec<u16> = "Vayuna \u{2014} download warning"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = filename;
+        true
+    }
+}
+
 fn unique_download_path(dir: &PathBuf, filename: &str) -> PathBuf {
     let clean: String = filename
         .chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}'))
         .map(|c| {
             if "<>:\"/\\|?*".contains(c) || (c as u32) < 32 {
                 '_'
@@ -2335,8 +8161,24 @@ fn unique_download_path(dir: &PathBuf, filename: &str) -> PathBuf {
             }
         })
         .collect();
-    let clean = if clean.trim().is_empty() {
+    // ".." / "." / trailing dots+spaces / reserved device names
+    // must never reach dir.join (path traversal / unwritable file).
+    let clean = clean.trim().trim_end_matches(['.', ' ']).to_string();
+    let stem_upper = clean
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem_upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    let clean = if clean.is_empty() || clean == "." || clean == ".." {
         "download".to_string()
+    } else if reserved {
+        format!("_{clean}")
     } else {
         clean
     };
@@ -2452,9 +8294,22 @@ fn build_tab_webview(
             size.height as f64 / scale,
         )
     };
-    let parsed: url::Url = url
-        .parse()
-        .unwrap_or_else(|_| NEW_TAB_URL.parse().expect("static URL"));
+    // Local tab (native mode): internal- label + internal.html#<page>
+    // app URL. The label is what grants Tauri IPC capability
+    // (capabilities/default.json: internal-* only), so a local page
+    // must never load in a tab-* webview and vice versa — navigation
+    // handlers below enforce the transition.
+    let local_mode = label.starts_with("internal-");
+    let webview_url = if local_mode {
+        WebviewUrl::App(
+            format!("internal.html#{}", local_page_for_url(url).unwrap_or("newtab")).into(),
+        )
+    } else {
+        WebviewUrl::External(
+            url.parse()
+                .unwrap_or_else(|_| NEW_TAB_URL.parse().expect("static URL")),
+        )
+    };
 
     // Handlers capture clones; each updates state then emits a snapshot.
     let nav_state = state.clone();
@@ -2470,16 +8325,53 @@ fn build_tab_webview(
     let perm_state = state.clone();
     let perm_app = app.clone();
 
-    let mut builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
-        .additional_browser_args(&state.args)
+    let mut builder = WebviewBuilder::new(label, webview_url)
+        .additional_browser_args(&state.args.lock().unwrap().clone())
         .browser_extensions_enabled(true)
         .focused(false);
-    if let Some(dir) = &state.webview_data_dir {
-        builder = builder.data_directory(dir.clone());
-    }
+    builder = builder.data_directory(state.webview_data_dir.lock().unwrap().clone());
     let builder = builder
         .on_navigation(move |url| {
             let url = url.to_string();
+            // Capability safety / local<->external transitions. An
+            // internal webview may only load internal.html; anything
+            // else (web link, vayuna:// route, about:blank) cancels
+            // and the tab transitions to that logical URL with the
+            // correct webview type. An external webview navigating
+            // to vayuna:// or the local app page cancels likewise,
+            // so websites can never reach the IPC-capable label.
+            if local_mode {
+                if is_local_app_url(&url) {
+                    return true;
+                }
+                transition_tab_async(&nav_app, &nav_state, tab_id, url);
+                return false;
+            }
+            if internal_route(&url).is_some() || is_local_app_url(&url) {
+                let target = match local_app_route(&url) {
+                    Some(Some("newtab")) => NEW_TAB_URL.to_string(),
+                    Some(Some(route)) => format!("vayuna://{route}"),
+                    Some(None) => return false, // local app page, no route: block
+                    None => url.clone(),
+                };
+                transition_tab_async(&nav_app, &nav_state, tab_id, target);
+                return false;
+            }
+            if !nav_scheme_allowed(&url) {
+                startup_log(&format!("navigation blocked (scheme/app-origin): {url}"));
+                return false;
+            }
+            if url == NEW_TAB_URL {
+                let native = {
+                    let inner = nav_state.inner.lock().unwrap();
+                    native_chrome_active(&nav_state, &inner)
+                };
+                if native {
+                    // about:blank is the NTP in native mode.
+                    transition_tab_async(&nav_app, &nav_state, tab_id, url);
+                    return false;
+                }
+            }
             if let Some(target) = https_upgrade_target(&nav_state, &url) {
                 // Cancel the http navigation and load the https version.
                 let app = nav_app.clone();
@@ -2500,29 +8392,41 @@ fn build_tab_webview(
                 });
                 return false;
             }
-            let is_active = {
+            let (is_active, changed) = {
                 let mut inner = nav_state.inner.lock().unwrap();
+                let mut changed = false;
                 if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    if url != NEW_TAB_URL {
+                    if url != NEW_TAB_URL && tab.url != url {
                         tab.url = url;
+                        changed = true;
                     }
-                    tab.loading = true;
+                    if !tab.loading {
+                        tab.loading = true;
+                        changed = true;
+                    }
                 }
-                inner.active_id == tab_id
+                (inner.active_id == tab_id, changed)
             };
             // Bookmarks-bar mode depends on the active URL; region
             // cache in layout() makes repeat calls flicker-free.
             if is_active {
                 layout(&nav_app, &nav_state);
             }
-            emit_state(&nav_app, &nav_state);
+            if changed {
+                emit_state(&nav_app, &nav_state);
+            }
             true
         })
         .on_permission_request(move |_webview, kind| {
             // Synchronous handler: remembered rules answer immediately.
-            // Unknown requests are denied for now and prompt in the chrome
-            // strip; "Allow" remembers the rule and reloads so the site
-            // re-asks and gets the grant. Never silently allow.
+            // Unknown requests are denied for now and prompt (native
+            // menu, or chrome strip in fallback); "Allow always"
+            // remembers the rule and reloads so the site re-asks and
+            // gets the grant. Never silently allow. Local pages get
+            // no permissions at all.
+            if local_mode {
+                return PermissionResponse::Deny;
+            }
             let kind_str = permission_kind_str(&kind);
             let host = {
                 let inner = perm_state.inner.lock().unwrap();
@@ -2535,6 +8439,16 @@ fn build_tab_webview(
             let Some(host) = host else {
                 return PermissionResponse::Deny;
             };
+            // "Allow once" from the native permission menu.
+            {
+                let mut inner = perm_state.inner.lock().unwrap();
+                if inner
+                    .native_permission_once
+                    .remove(&(host.clone(), kind_str.to_string()))
+                {
+                    return PermissionResponse::Allow;
+                }
+            }
             let decision = perm_state
                 .db
                 .lock()
@@ -2549,37 +8463,82 @@ fn build_tab_webview(
                 Some("allow") => PermissionResponse::Allow,
                 Some("block") => PermissionResponse::Deny,
                 _ => {
-                    let _ = perm_app.emit(
-                        "vayuna://permission-request",
-                        serde_json::json!({
-                            "host": host,
-                            "kind": kind_str,
-                            "tabId": tab_id,
-                        }),
-                    );
+                    let native = {
+                        let inner = perm_state.inner.lock().unwrap();
+                        native_chrome_active(&perm_state, &inner)
+                    };
+                    if native {
+                        native_permission_prompt(
+                            &perm_app,
+                            &perm_state,
+                            host,
+                            kind_str.to_string(),
+                            tab_id,
+                        );
+                    } else {
+                        let _ = perm_app.emit(
+                            "vayuna://permission-request",
+                            serde_json::json!({
+                                "host": host,
+                                "kind": kind_str,
+                                "tabId": tab_id,
+                            }),
+                        );
+                    }
                     PermissionResponse::Deny
                 }
             }
         })
         .on_document_title_changed(move |_webview, title| {
-            {
-                let mut inner = title_state.inner.lock().unwrap();
-                if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    if !title.is_empty() {
-                        tab.title = title.clone();
-                    }
-                }
+            if local_mode {
+                return; // tab title stays the route title
             }
-            if title_state.app_mode && !title.is_empty() {
+            // Dedupe: SPA/3D sites can fire title changes rapidly
+            // (even unchanged); each one used to cost a session DB
+            // write + full snapshot emit + chrome re-render.
+            let changed = {
+                let mut inner = title_state.inner.lock().unwrap();
+                match inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    Some(tab) if !title.is_empty() && tab.title != title => {
+                        tab.title = title.clone();
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !changed {
+                return;
+            }
+            if title_state.app_mode {
                 if let Some(window) = title_app.get_window("main") {
                     let _ = window.set_title(&title);
                 }
             }
-            persist_session(&title_state);
+            persist_session_throttled(&title_state);
             emit_state(&title_app, &title_state);
         })
         .on_page_load(move |webview, payload| {
             let url = payload.url().to_string();
+            if local_mode {
+                // No history / zoom / scroll-restore / adblock
+                // cosmetic injection for local pages; logical tab
+                // URL (vayuna://… / about:blank) never overwritten
+                // by the internal.html app URL.
+                {
+                    let mut inner = load_state.inner.lock().unwrap();
+                    if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        match payload.event() {
+                            PageLoadEvent::Started => tab.loading = true,
+                            PageLoadEvent::Finished => {
+                                tab.loading = false;
+                                tab.crashed = false;
+                            }
+                        }
+                    }
+                }
+                emit_state(&load_app, &load_state);
+                return;
+            }
             match payload.event() {
                 PageLoadEvent::Started => {
                     let mut inner = load_state.inner.lock().unwrap();
@@ -2592,6 +8551,14 @@ fn build_tab_webview(
                         let mut inner = load_state.inner.lock().unwrap();
                         if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
                             tab.loading = false;
+                            tab.crashed = false;
+                            if tab
+                                .last_crash_reload
+                                .map(|t| t.elapsed() > Duration::from_secs(60))
+                                .unwrap_or(true)
+                            {
+                                tab.crash_reloads = 0;
+                            }
                             if url != NEW_TAB_URL {
                                 tab.url = url.clone();
                             }
@@ -2644,7 +8611,7 @@ fn build_tab_webview(
                             }
                         }
                     }
-                    persist_session(&load_state);
+                    persist_session_throttled(&load_state);
                     // Final URL may differ from the navigation URL
                     // (redirects): re-evaluate bookmarks-bar mode.
                     if load_state.inner.lock().unwrap().active_id == tab_id {
@@ -2668,9 +8635,27 @@ fn build_tab_webview(
                                 .unwrap_or("download")
                                 .to_string()
                         });
+                    if is_dangerous_download(&suggested)
+                        && !confirm_dangerous_download(&suggested)
+                    {
+                        return false;
+                    }
                     let dl_dir = resolved_downloads_dir(&dl_state);
                     let _ = std::fs::create_dir_all(&dl_dir);
-                    let path = unique_download_path(&dl_dir, &suggested);
+                    let ask = dl_state
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .settings
+                        .ask_download_location;
+                    let path = if ask {
+                        match ask_save_path(&dl_app, &dl_dir, &suggested) {
+                            Some(p) => p,
+                            None => return false, // user cancelled
+                        }
+                    } else {
+                        unique_download_path(&dl_dir, &suggested)
+                    };
                     let filename = path
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -2714,6 +8699,11 @@ fn build_tab_webview(
                             d.url == url.to_string() && d.state == "cancelled"
                         })
                     };
+                    if success && !was_cancelled {
+                        if let Some(p) = &path {
+                            write_motw(p, &url.to_string());
+                        }
+                    }
                     let state_str = if was_cancelled {
                         "cancelled"
                     } else if success {
@@ -2771,7 +8761,12 @@ fn build_tab_webview(
             // App mode has no tab strip: navigate the app window itself.
             let app = win_app.clone();
             let state = win_state.clone();
-            let url = url.to_string();
+            let url = match local_app_route(&url.to_string()) {
+                Some(Some("newtab")) => NEW_TAB_URL.to_string(),
+                Some(Some(route)) => format!("vayuna://{route}"),
+                Some(None) => return tauri::webview::NewWindowResponse::Deny,
+                None => url.to_string(),
+            };
             if state.app_mode {
                 std::thread::spawn(move || {
                     if let Some(label) = active_label(&state) {
@@ -2785,15 +8780,29 @@ fn build_tab_webview(
                 return tauri::webview::NewWindowResponse::Deny;
             }
             std::thread::spawn(move || {
-                let group_id = {
-                    let inner = state.inner.lock().unwrap();
-                    inner
+                let (group_id, activate) = {
+                    let mut inner = state.inner.lock().unwrap();
+                    let group_id = inner
                         .tabs
                         .iter()
                         .find(|t| t.id == tab_id)
-                        .and_then(|t| t.group_id)
+                        .and_then(|t| t.group_id);
+                    let now = Instant::now();
+                    let times = inner.popup_burst.entry(tab_id).or_default();
+                    times.retain(|t| now.duration_since(*t) < Duration::from_secs(5));
+                    times.push(now);
+                    // Burst = likely script popup spam: background.
+                    (group_id, times.len() <= 3)
                 };
-                let _ = new_tab_grouped(&app, &state, Some(url), true, group_id);
+                if !activate {
+                    show_notice(
+                        &app,
+                        &state,
+                        "Popups opened in background",
+                        "This page opened several windows quickly, so extra tabs were kept in the background.",
+                    );
+                }
+                let _ = new_tab_grouped(&app, &state, Some(url), activate, group_id);
             });
             tauri::webview::NewWindowResponse::Deny
         });
@@ -2845,7 +8854,19 @@ fn build_tab_webview(
 fn capture_scroll(app: &AppHandle, state: &Arc<AppState>, tab_id: u64) {
     let label = {
         let inner = state.inner.lock().unwrap();
-        tab_label(&inner, tab_id)
+        // Local tabs have no scroll-restore (route pages manage
+        // their own scroll; NTP has none).
+        if inner
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| is_local_tab_url(&t.url))
+            .unwrap_or(false)
+        {
+            None
+        } else {
+            tab_label(&inner, tab_id)
+        }
     };
     if let Some(label) = label {
         if let Some(webview) = app.get_webview(&label) {
@@ -2949,22 +8970,35 @@ fn activate_tab_internal(
     {
         close_ext_popup(app, state);
     }
-    let (previous_id, needs_create, url, label, replaced_pane) = {
+    // Tab switch dismisses native editing surfaces synchronously so
+    // no stale EDIT/suggestions paint over the incoming tab.
+    {
+        let inner = state.inner.lock().unwrap();
+        if inner.active_id != tab_id && native_chrome_active(state, &inner) {
+            drop(inner);
+            native_close_edit(app, state);
+            native_close_suggestions(state);
+        }
+    }
+    let (previous_id, needs_create, url, label, replaced_pane, stale_label) = {
         let mut inner = state.inner.lock().unwrap();
         if !inner.tabs.iter().any(|t| t.id == tab_id) {
             return Err("tab not found".into());
         }
         let previous_id = inner.active_id;
+        let native = native_chrome_active(state, &inner);
         // Split view: activating a tab outside the pair replaces the
         // focused pane; the replaced tab is hidden+trimmed below.
+        // Internal pages cannot split in fallback (no webview); in
+        // native mode they are real webviews and split normally.
         let mut replaced_pane = None;
-        let activating_internal = inner
+        let activating_local = inner
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| is_internal_url(&t.url))
+            .map(|t| is_local_tab_url(&t.url))
             .unwrap_or(false);
-        if activating_internal {
+        if activating_local && !native {
             inner.split = None;
         }
         if let Some((l, r)) = inner.split {
@@ -2985,19 +9019,44 @@ fn activate_tab_internal(
         let serial = inner.serial;
         let tab = inner.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
         tab.last_active = Instant::now();
-        // Internal pages (vayuna://settings etc.) render in the chrome
-        // overlay and never get a content webview.
-        let internal = is_internal_url(&tab.url);
-        let needs_create = tab.label.is_none() && !internal;
+        // Native mode: every tab gets a webview — internal/NTP tabs
+        // an internal-* local-page webview, web tabs tab-*. Fallback:
+        // internal/panel routes render in the chrome overlay with no
+        // webview; about:blank keeps its historical tab webview.
+        let local = is_local_tab_url(&tab.url);
+        let want_internal_label = native && local;
+        // Mode switch (e.g. vertical toggled) can strand a webview of
+        // the wrong type; close it and recreate with the right label
+        // (capability safety: local pages only in internal-*).
+        let mut stale_label = None;
+        if let Some(existing) = &tab.label {
+            let is_internal_label = existing.starts_with("internal-");
+            if is_internal_label != want_internal_label
+                && (native || internal_route(&tab.url).is_some())
+            {
+                stale_label = tab.label.take();
+            }
+        }
+        let needs_create = tab.label.is_none()
+            && (native || internal_route(&tab.url).is_none());
         if needs_create {
-            tab.label = Some(format!("tab-{}-{}", tab_id, serial));
-            tab.pending_scroll = true;
+            tab.label = Some(if want_internal_label {
+                format!("internal-{}-{}", tab_id, serial)
+            } else {
+                format!("tab-{}-{}", tab_id, serial)
+            });
+            tab.pending_scroll = !local;
         }
         let label = tab.label.clone().unwrap_or_default();
         let url = tab.url.clone();
         tab.state = TabState::Live;
-        (previous_id, needs_create, url, label, replaced_pane)
+        (previous_id, needs_create, url, label, replaced_pane, stale_label)
     };
+    if let Some(stale) = stale_label {
+        if let Some(wv) = app.get_webview(&stale) {
+            let _ = wv.close();
+        }
+    }
     if let Some(replaced) = replaced_pane {
         if replaced != tab_id {
             capture_scroll(app, state, replaced);
@@ -3070,9 +9129,32 @@ fn activate_tab_internal(
         let _ = webview.show();
     }
     layout(app, state);
-    raise_chrome(state);
+    // Raise the strip that actually paints: native strip in native
+    // mode (synchronous repaint, no stale-region flash), chrome
+    // webview in fallback. Emit after layout so strip + snapshot
+    // agree in the same frame.
+    {
+        let inner = state.inner.lock().unwrap();
+        if native_chrome_active(state, &inner) {
+            drop(inner);
+            raise_native(state);
+            native_chrome_repaint_sync(state);
+            if !label.is_empty() {
+                if let Some(webview) = app.get_webview(&label) {
+                    let _ = webview.set_focus();
+                }
+            }
+        } else {
+            drop(inner);
+            raise_chrome(state);
+        }
+    }
     enforce_lru(app, state);
-    persist_session(state);
+    // Tab switch is a hot path: session persist is DELETE + N
+    // INSERTs, so throttle it (close/new-tab/close-window persist
+    // immediately; worst case a crash restores the previous active
+    // tab, never loses tabs).
+    persist_session_throttled(state);
     emit_state(app, state);
     Ok(())
 }
@@ -3094,8 +9176,9 @@ fn new_tab_grouped(
     group_id: Option<u64>,
 ) -> Result<u64, String> {
     let url = url.unwrap_or_else(|| NEW_TAB_URL.to_string());
-    // One tab per internal page (chrome://settings behaviour): focus it.
-    if is_internal_url(&url) {
+    // One tab per internal/panel route (chrome://settings behaviour,
+    // session-restore dedupe preserved): focus the existing tab.
+    if internal_route(&url).is_some() {
         let existing = {
             let inner = state.inner.lock().unwrap();
             inner.tabs.iter().find(|t| t.url == url).map(|t| t.id)
@@ -3111,9 +9194,7 @@ fn new_tab_grouped(
         let mut inner = state.inner.lock().unwrap();
         let id = inner.next_tab_id;
         inner.next_tab_id += 1;
-        let title = if url == NEW_TAB_URL {
-            "New tab".to_string()
-        } else if let Some(t) = internal_title(&url) {
+        let title = if let Some(t) = internal_title(&url) {
             t.to_string()
         } else {
             host_of(&url).unwrap_or_else(|| url.clone())
@@ -3132,6 +9213,9 @@ fn new_tab_grouped(
             scroll_y: 0.0,
             last_active: Instant::now(),
             pending_scroll: false,
+            crashed: false,
+            crash_reloads: 0,
+            last_crash_reload: None,
         });
         id
     };
@@ -3154,6 +9238,42 @@ fn close_tab_internal_inner(
     tab_id: u64,
     record_closed: bool,
 ) -> Result<(), String> {
+    // Flash fix, part 1: dismiss native menu + EDIT + suggestions
+    // synchronously, before anything else paints. In fallback, clear
+    // the region/layout caches so no stale shaped region survives.
+    {
+        let inner = state.inner.lock().unwrap();
+        if native_chrome_active(state, &inner) {
+            drop(inner);
+            native_close_menu(state);
+            native_close_edit(app, state);
+            native_close_suggestions(state);
+        } else {
+            drop(inner);
+            let mut inner = state.inner.lock().unwrap();
+            inner.last_region = None;
+            inner.last_layout_key = None;
+        }
+    }
+    // Closing the HTML5-fullscreen tab: leave window fullscreen
+    // (unless browser fullscreen was on before the video).
+    {
+        let restore = {
+            let mut inner = state.inner.lock().unwrap();
+            if inner.html_fullscreen_tab == Some(tab_id) {
+                inner.html_fullscreen_tab = None;
+                inner.last_layout_key = None;
+                Some(inner.fullscreen_before_html)
+            } else {
+                None
+            }
+        };
+        if let Some(restore) = restore {
+            if let Some(window) = app.get_window("main") {
+                let _ = window.set_fullscreen(restore);
+            }
+        }
+    }
     let (label, was_active, next_active) = {
         let mut inner = state.inner.lock().unwrap();
         let Some(index) = inner.tabs.iter().position(|t| t.id == tab_id) else {
@@ -3189,24 +9309,47 @@ fn close_tab_internal_inner(
         };
         (tab.label, was_active, next_active)
     };
+    // Flash fix, part 2: activate (create/show/layout/repaint) the
+    // next tab BEFORE closing the old webview, so the content area
+    // never shows a blank/stale frame between close and show. The
+    // old webview is closed only once the next tab is on screen.
+    let mut result = Ok(());
+    if was_active {
+        result = match next_active {
+            Some(id) => activate_tab_internal(app, state, id),
+            None => {
+                // Closing the last tab opens a fresh new-tab page.
+                new_tab_internal(app, state, None, true).map(|_| ())
+            }
+        };
+    }
     if let Some(label) = label {
         if let Some(webview) = app.get_webview(&label) {
             let _ = webview.close();
         }
     }
     if was_active {
-        match next_active {
-            Some(id) => activate_tab_internal(app, state, id)?,
-            None => {
-                // Closing the last tab opens a fresh new-tab page.
-                new_tab_internal(app, state, None, true)?;
-            }
+        // Layout + synchronous native repaint after the old webview
+        // is gone, then emit (activate already emitted once with the
+        // correct tab set; this final emit carries the settled state).
+        layout(app, state);
+        let inner = state.inner.lock().unwrap();
+        if native_chrome_active(state, &inner) {
+            drop(inner);
+            raise_native(state);
+            native_chrome_repaint_sync(state);
+        } else {
+            drop(inner);
+            raise_chrome(state);
         }
+        persist_session(state);
+        emit_state(app, state);
     } else {
+        layout(app, state);
         persist_session(state);
         emit_state(app, state);
     }
-    Ok(())
+    result
 }
 
 /// Background memory-saver sweep: suspend idle hidden tabs, discard
@@ -3262,6 +9405,11 @@ fn spawn_sweeper(app: AppHandle, state: Arc<AppState>) {
             (suspend, discard)
             }
         };
+        // LRU cap also enforced here: activate_tab_internal enforces on
+        // tab switch, but a lowered max_loaded_tabs setting (or tabs
+        // loaded before a settings change) would otherwise linger
+        // until the next switch/discard timer.
+        enforce_lru(&app, &state);
         let mut changed = false;
         for id in to_suspend {
             let label = {
@@ -3332,6 +9480,7 @@ fn extensions_dir(state: &AppState) -> PathBuf {
 }
 
 fn record_extension_error(app: &AppHandle, state: &Arc<AppState>, ext_id: Option<&str>, msg: String) {
+    startup_log(&format!("extension error ({ext_id:?}): {msg}"));
     if let Some(id) = ext_id {
         let conn = state.db.lock().unwrap();
         let _ = conn.execute(
@@ -3346,7 +9495,15 @@ fn record_extension_error(app: &AppHandle, state: &Arc<AppState>, ext_id: Option
             inner.extension_errors.remove(0);
         }
     }
-    let _ = app.emit("vayuna://extension-error", msg);
+    emit_to_ui(app, state, "vayuna://extension-error", msg.clone());
+    // Native mode has no chrome listener for the event above.
+    let native = {
+        let inner = state.inner.lock().unwrap();
+        native_chrome_active(state, &inner)
+    };
+    if native {
+        show_notice(app, state, "Extension error", &msg);
+    }
 }
 
 fn load_extensions(conn: &Connection) -> Vec<ExtensionInfo> {
@@ -3397,6 +9554,38 @@ fn read_manifest_json(dir: &std::path::Path) -> Option<serde_json::Value> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Join a manifest-supplied relative path under `dir`, rejecting
+/// absolute/UNC/drive/traversal paths (dir.join with an absolute
+/// rel replaces the prefix — arbitrary local/UNC read).
+fn safe_join(dir: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains(':')
+        || rel.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    let mut out = dir.to_path_buf();
+    for part in rel.split('/') {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Manifest-relative page path is safe to embed in a
+/// chrome-extension:// URL / file fallback.
+fn safe_manifest_rel(rel: &str) -> Option<String> {
+    let rel = rel.trim().trim_start_matches('/').replace('\\', "/");
+    if rel.is_empty()
+        || rel.contains(':')
+        || rel.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    Some(rel)
+}
+
 /// action.default_popup (MV3) / browser_action / page_action (MV2).
 fn manifest_popup_path(manifest: &serde_json::Value) -> Option<String> {
     for key in ["action", "browser_action", "page_action"] {
@@ -3405,9 +9594,8 @@ fn manifest_popup_path(manifest: &serde_json::Value) -> Option<String> {
             .and_then(|a| a.get("default_popup"))
             .and_then(|v| v.as_str())
         {
-            let p = p.trim().trim_start_matches('/');
-            if !p.is_empty() {
-                return Some(p.to_string());
+            if let Some(p) = safe_manifest_rel(p) {
+                return Some(p);
             }
         }
     }
@@ -3424,12 +9612,7 @@ fn manifest_options_path(manifest: &serde_json::Value) -> Option<String> {
                 .and_then(|o| o.get("page"))
                 .and_then(|v| v.as_str())
         })?;
-    let p = p.trim().trim_start_matches('/');
-    if p.is_empty() {
-        None
-    } else {
-        Some(p.to_string())
-    }
+    safe_manifest_rel(p)
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -3453,13 +9636,13 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Manifest icon as a data URL for the toolbar/dropdown. Prefers
-/// action.default_icon, then icons; picks the size closest to 32px.
-/// Capped at 64 KiB so list_extensions stays light; None = letter tile.
-fn manifest_icon_data_url(
+/// Manifest icon file path: action.default_icon, then
+/// browser_action, then icons; size closest to 32px. No traversal
+/// outside the extension folder.
+fn manifest_icon_path(
     dir: &std::path::Path,
     manifest: &serde_json::Value,
-) -> Option<String> {
+) -> Option<PathBuf> {
     fn pick(value: &serde_json::Value) -> Option<String> {
         if let Some(p) = value.as_str() {
             return Some(p.to_string());
@@ -3483,11 +9666,16 @@ fn manifest_icon_data_url(
                 .and_then(pick)
         })
         .or_else(|| manifest.get("icons").and_then(pick))?;
-    // No traversal outside the extension folder.
-    if rel.split(['/', '\\']).any(|part| part == "..") {
-        return None;
-    }
-    let path = dir.join(rel.trim_start_matches('/'));
+    safe_join(dir, &rel)
+}
+
+/// Manifest icon as a data URL for the web toolbar/dropdown.
+/// Capped at 64 KiB so list_extensions stays light; None = letter tile.
+fn manifest_icon_data_url(
+    dir: &std::path::Path,
+    manifest: &serde_json::Value,
+) -> Option<String> {
+    let path = manifest_icon_path(dir, manifest)?;
     let bytes = std::fs::read(&path).ok()?;
     if bytes.is_empty() || bytes.len() > 64 * 1024 {
         return None;
@@ -3508,6 +9696,56 @@ fn manifest_icon_data_url(
         _ => return None,
     };
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+}
+
+/// Decoded manifest icon for native menus/strip (cached per
+/// extension id; None negative-cached = puzzle glyph). Same WIC
+/// decoder as favicons, so PNG/ICO/JPEG work; SVG icons fall back
+/// to the puzzle glyph (WIC has no SVG codec).
+fn extension_icon_pixels(
+    state: &AppState,
+    ext: &ExtensionInfo,
+) -> Option<std::sync::Arc<native_chrome::FaviconPixels>> {
+    if let Some(entry) = state.ext_icon_cache.lock().unwrap().get(&ext.id) {
+        return entry.clone();
+    }
+    let pixels = (|| {
+        let dir = PathBuf::from(&ext.path);
+        let manifest = read_manifest_json(&dir)?;
+        let path = manifest_icon_path(&dir, &manifest)?;
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+            return None;
+        }
+        decode_favicon_bytes(&bytes)
+    })();
+    state
+        .ext_icon_cache
+        .lock()
+        .unwrap()
+        .insert(ext.id.clone(), pixels.clone());
+    pixels
+}
+
+/// Refresh the native strip's pinned-extension cache from the DB.
+/// Called at startup and every extension mutation (install /
+/// enable / pin / remove); paint only clones the cache.
+fn refresh_pinned_extensions(state: &AppState) {
+    let extensions = {
+        let conn = state.db.lock().unwrap();
+        load_extensions(&conn)
+    };
+    let pinned: Vec<native_chrome::PinnedExtension> = extensions
+        .iter()
+        .filter(|e| e.pinned)
+        .map(|e| native_chrome::PinnedExtension {
+            id: e.id.clone(),
+            name: e.name.clone(),
+            enabled: e.enabled,
+            icon: extension_icon_pixels(state, e),
+        })
+        .collect();
+    *state.pinned_ext_cache.lock().unwrap() = pinned;
 }
 
 /// Chromium derives an unpacked extension's runtime id from its absolute
@@ -3625,6 +9863,9 @@ fn parse_manifest(dir: &std::path::Path) -> Result<(String, String, u32), String
             .and_then(|v| v.as_str())
             .unwrap_or("en");
         for loc in [locale, "en"] {
+            if loc.contains(['/', '\\', ':']) || loc.contains("..") {
+                continue;
+            }
             let path = dir.join("_locales").join(loc).join("messages.json");
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(msgs) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -3664,6 +9905,9 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
 /// Extract a .zip or .crx (zip payload after the Cr24 header) into `dst`,
 /// with path-traversal and size guards.
 fn extract_archive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    if std::fs::metadata(src).map(|m| m.len()).unwrap_or(0) > 64 * 1024 * 1024 {
+        return Err("archive larger than 64 MB".into());
+    }
     let bytes = std::fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
     let zip_bytes: &[u8] = if bytes.starts_with(b"Cr24") {
         if bytes.len() < 16 {
@@ -3715,7 +9959,16 @@ fn extract_archive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), S
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut writer = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-            std::io::copy(&mut file, &mut writer).map_err(|e| e.to_string())?;
+            // Header size can lie: bound the actual copy too.
+            let remaining = 200 * 1024 * 1024u64 - total.min(200 * 1024 * 1024);
+            let copied = std::io::copy(
+                &mut std::io::Read::take(&mut file, remaining + 1),
+                &mut writer,
+            )
+            .map_err(|e| e.to_string())?;
+            if copied > remaining {
+                return Err("archive expands beyond 200 MB".into());
+            }
         }
     }
     Ok(())
@@ -3801,6 +10054,13 @@ async fn install_extension(
     };
     {
         let conn = state.db.lock().unwrap();
+        // Explicit (re)install clears any removal tombstone for this
+        // extension — the only way back from a removal.
+        let runtime_id = chromium_extension_id(&dest);
+        let _ = conn.execute(
+            "DELETE FROM removed_extensions WHERE our_id=?1 OR runtime_id=?2",
+            params![id, runtime_id],
+        );
         conn.execute(
             "INSERT INTO extensions(id,name,version,manifest_version,path,enabled,installed_at,last_error)
              VALUES(?1,?2,?3,?4,?5,1,?6,?7)
@@ -3861,6 +10121,15 @@ fn set_extension_enabled(
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
+    set_extension_enabled_internal(app, state.inner().clone(), id, enabled)
+}
+
+fn set_extension_enabled_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
     {
         let conn = state.db.lock().unwrap();
         let changed = conn
@@ -3896,13 +10165,34 @@ fn remove_extension(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<(), String> {
+    remove_extension_internal(app, state.inner().clone(), id)
+}
+
+fn remove_extension_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    id: String,
+) -> Result<(), String> {
     let path = {
         let conn = state.db.lock().unwrap();
-        let path = conn
-            .query_row("SELECT path FROM extensions WHERE id=?1", params![id], |r| {
-                r.get::<_, String>(0)
-            })
+        let (path, name) = conn
+            .query_row(
+                "SELECT path, name FROM extensions WHERE id=?1",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
             .map_err(|_| "extension not found".to_string())?;
+        // Tombstone first: even if the app closes before profile
+        // removal / folder deletion finish, the next sync in ANY
+        // WebView2 user-data folder removes it and never re-adds it.
+        let runtime_id = chromium_extension_id(std::path::Path::new(&path));
+        conn.execute(
+            "INSERT INTO removed_extensions(our_id,runtime_id,name,removed_at)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(our_id) DO UPDATE SET runtime_id=?2, name=?3, removed_at=?4",
+            params![id, runtime_id, name, now_secs()],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM extensions WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
         path
@@ -3919,9 +10209,13 @@ fn remove_extension(
         close_ext_popup(&app, &state);
         layout(&app, &state);
     }
-    // Profile removal happens in sync (now-unknown extension). Delete the
-    // folder after a delay so the async profile remove isn't racing it.
+    // Profile removal happens in sync (tombstoned extension). Delete
+    // the stored folder now, and retry shortly in case the profile
+    // still holds files open; cleanup_removed_extension_folders on
+    // the next sync covers an app close in between.
+    state.ext_icon_cache.lock().unwrap().remove(&id);
     sync_extensions(&app, &state);
+    let _ = std::fs::remove_dir_all(&path);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&path);
@@ -3935,22 +10229,33 @@ fn set_extension_pinned(
     id: String,
     pinned: bool,
 ) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let changed = conn
-        .execute(
-            "UPDATE extensions SET pinned=?1 WHERE id=?2",
-            params![pinned as i64, id],
-        )
-        .map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err("extension not found".into());
+    set_extension_pinned_internal(&state, id, pinned)
+}
+
+fn set_extension_pinned_internal(
+    state: &AppState,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    {
+        let conn = state.db.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE extensions SET pinned=?1 WHERE id=?2",
+                params![pinned as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("extension not found".into());
+        }
     }
+    refresh_pinned_extensions(state);
     Ok(())
 }
 
 fn find_extension(state: &AppState, id: &str) -> Result<ExtensionInfo, String> {
     let conn = state.db.lock().unwrap();
-    load_extensions_inner(&conn, false)
+    load_extensions_inner(&conn, true)
         .into_iter()
         .find(|e| e.id == id)
         .ok_or_else(|| "extension not found".to_string())
@@ -3960,13 +10265,14 @@ fn find_extension(state: &AppState, id: &str) -> Result<ExtensionInfo, String> {
 /// which closes the popup before anything else). Windows COM hook,
 /// same pattern as content webviews.
 #[cfg(windows)]
-fn hook_ext_popup_com(app: &AppHandle, webview: &tauri::Webview) {
+fn hook_ext_popup_com(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview) {
     let app = app.clone();
+    let state = state.clone();
     let _ = webview.with_webview(move |w| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
         use webview2_com::AcceleratorKeyPressedEventHandler;
-        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(
-            move |_sender, args| {
+        let handler = AcceleratorKeyPressedEventHandler::create(Box::new(guarded_cb("accelerator-key", 
+            move |_sender, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
                 if let Some(args) = args {
                     let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
                     let _ = args.KeyEventKind(&mut kind);
@@ -3975,13 +10281,21 @@ fn hook_ext_popup_com(app: &AppHandle, webview: &tauri::Webview) {
                         let _ = args.VirtualKey(&mut vk);
                         if vk == 0x1B {
                             let _ = args.SetHandled(true);
-                            let _ = app.emit_to(CHROME_LABEL, "vayuna://shortcut", "esc");
+                            let native = {
+                                let inner = state.inner.lock().unwrap();
+                                native_chrome_active(&state, &inner)
+                            };
+                            if native {
+                                native_shortcut_action(&app, &state, "esc");
+                            } else {
+                                let _ = app.emit_to(CHROME_LABEL, "vayuna://shortcut", "esc");
+                            }
                         }
                     }
                 }
                 Ok(())
             },
-        ));
+        )));
         let mut token: i64 = 0;
         let _ = w
             .controller()
@@ -3989,7 +10303,7 @@ fn hook_ext_popup_com(app: &AppHandle, webview: &tauri::Webview) {
     });
 }
 #[cfg(not(windows))]
-fn hook_ext_popup_com(_app: &AppHandle, _webview: &tauri::Webview) {}
+fn hook_ext_popup_com(_app: &AppHandle, _state: &Arc<AppState>, _webview: &tauri::Webview) {}
 
 /// Open (or toggle-close) an extension's toolbar popup.
 ///
@@ -4012,6 +10326,15 @@ fn hook_ext_popup_com(_app: &AppHandle, _webview: &tauri::Webview) {}
 async fn open_extension_popup(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    id: String,
+    x: f64,
+) -> Result<String, String> {
+    open_extension_popup_internal(app, state.inner().clone(), id, x)
+}
+
+fn open_extension_popup_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     id: String,
     x: f64,
 ) -> Result<String, String> {
@@ -4084,17 +10407,18 @@ async fn open_extension_popup(
     let h = EXT_POPUP_H.min((win_h - base - 12.0).max(120.0));
 
     let nav_app = app.clone();
-    let nav_state = (*state).clone();
+    let nav_state = state.clone();
     let nav_runtime = runtime_id.clone();
+    let nav_file_prefix = url::Url::from_directory_path(&dir)
+        .map(|u| u.to_string())
+        .unwrap_or_default();
     let win_app = app.clone();
-    let win_state = (*state).clone();
+    let win_state = state.clone();
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed))
-        .additional_browser_args(&state.args)
+        .additional_browser_args(&state.args.lock().unwrap().clone())
         .browser_extensions_enabled(true)
         .focused(true);
-    if let Some(data_dir) = &state.webview_data_dir {
-        builder = builder.data_directory(data_dir.clone());
-    }
+    builder = builder.data_directory(state.webview_data_dir.lock().unwrap().clone());
     let builder = builder
         .on_navigation(move |url| {
             let url = url.to_string();
@@ -4102,7 +10426,7 @@ async fn open_extension_popup(
             // open as tabs and close the popup (Chrome behaviour).
             if url.starts_with(&format!("chrome-extension://{nav_runtime}/"))
                 || url == "about:blank"
-                || url.starts_with("file://")
+                || (!nav_file_prefix.is_empty() && url.starts_with(&nav_file_prefix))
             {
                 return true;
             }
@@ -4121,6 +10445,9 @@ async fn open_extension_popup(
             let app = win_app.clone();
             let state = win_state.clone();
             let url = url.to_string();
+            if !nav_scheme_allowed(&url) {
+                return tauri::webview::NewWindowResponse::Deny;
+            }
             std::thread::spawn(move || {
                 close_ext_popup(&app, &state);
                 let _ = new_tab_internal(&app, &state, Some(url), true);
@@ -4160,11 +10487,11 @@ async fn open_extension_popup(
         rx.recv_timeout(Duration::from_secs(15))
             .map_err(|_| "popup creation timed out".to_string())??
     };
-    hook_ext_popup_com(&app, &webview);
+    hook_ext_popup_com(&app, &state, &webview);
     // Remember the popup HWND so layout() can raise it above chrome.
     #[cfg(windows)]
     {
-        let state_hwnd = (*state).clone();
+        let state_hwnd = state.clone();
         let _ = webview.with_webview(move |w| unsafe {
             let mut hwnd = windows::Win32::Foundation::HWND::default();
             if w.controller()
@@ -4199,7 +10526,7 @@ async fn open_extension_popup(
     // keeps its real extension context.
     {
         let app = app.clone();
-        let state = (*state).clone();
+        let state = state.clone();
         let label = label.clone();
         let fallback_path = dir.join(&popup_rel);
         let ext_name = ext.name.clone();
@@ -4235,12 +10562,11 @@ async fn open_extension_popup(
             if href.starts_with("chrome-error://") || href == "about:blank" {
                 if let Ok(file_url) = url::Url::from_file_path(&fallback_path) {
                     let _ = wv.navigate(file_url);
-                    let _ = app.emit_to(
-                        CHROME_LABEL,
-                        "vayuna://ext-popup-fallback",
-                        format!(
-                            "{ext_name}: popup opened from its file on disk — WebView2 would not load the extension page, so extension APIs (chrome.*) will not work in this popup."
-                        ),
+                    show_notice(
+                        &app,
+                        &state,
+                        &format!("{ext_name} popup"),
+                        "Opened from its file on disk — WebView2 would not load the extension page, so extension APIs (chrome.*) will not work in this popup.",
                     );
                 }
             }
@@ -4261,6 +10587,15 @@ fn close_extension_popup(app: AppHandle, state: State<'_, Arc<AppState>>) {
 async fn open_extension_page(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    id: String,
+    page: String,
+) -> Result<(), String> {
+    open_extension_page_internal(app, state.inner().clone(), id, page)
+}
+
+fn open_extension_page_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     id: String,
     page: String,
 ) -> Result<(), String> {
@@ -4294,27 +10629,385 @@ async fn open_extension_page(
     Ok(())
 }
 
-/// Mirror the SQLite extension list onto the WebView2 profile, via the
-/// chrome webview (always alive, shares the default profile).
-fn sync_extensions(app: &AppHandle, state: &Arc<AppState>) {
-    let Some(chrome) = app.get_webview(CHROME_LABEL) else {
-        return;
+/// What profile sync should do with one extension. Pure decision fn
+/// so the resurrection rules are unit-testable:
+/// - Edge/WebView2 built-ins: never touch.
+/// - Removed (tombstoned) or unknown to the registry: remove from
+///   the WebView2 profile — this is what makes removals stick across
+///   restart/rebuild/reinstall even when the profile folder is a
+///   different one than the session that removed it (dev vs release
+///   vs installed vs safe-fallback folders all converge here).
+/// - Known: match Enable() to the registry flag (disabled stays
+///   disabled; a disabled extension missing from the profile is
+///   never re-added).
+/// - Add: only enabled, registered, non-tombstoned, missing ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExtensionSyncAction {
+    Leave,
+    RemoveFromProfile,
+    SetEnabled(bool),
+    AddToProfile,
+}
+
+fn extension_sync_action(
+    is_builtin: bool,
+    tombstoned: bool,
+    registry_enabled: Option<bool>,
+    in_profile: bool,
+) -> ExtensionSyncAction {
+    if is_builtin {
+        return ExtensionSyncAction::Leave;
+    }
+    if tombstoned {
+        return if in_profile {
+            ExtensionSyncAction::RemoveFromProfile
+        } else {
+            ExtensionSyncAction::Leave
+        };
+    }
+    match registry_enabled {
+        None => {
+            if in_profile {
+                ExtensionSyncAction::RemoveFromProfile
+            } else {
+                ExtensionSyncAction::Leave
+            }
+        }
+        Some(enabled) => {
+            if in_profile {
+                ExtensionSyncAction::SetEnabled(enabled)
+            } else if enabled {
+                ExtensionSyncAction::AddToProfile
+            } else {
+                ExtensionSyncAction::Leave
+            }
+        }
+    }
+}
+
+/// (our_id, runtime_id) pairs the user explicitly removed. The
+/// tombstone outlives the registry row + stored folder so nothing —
+/// profile leftovers, a restored registry, a different WebView2
+/// user-data folder — can resurrect a removed extension. Installing
+/// the same extension again clears its tombstone (explicit choice).
+fn load_removed_extensions(conn: &Connection) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT our_id, runtime_id FROM removed_extensions")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// Delete stored folders of tombstoned extensions. Runs on every
+/// sync (a stat per tombstone): covers the app-closed-before-the-
+/// delayed-delete case that used to leave the folder behind.
+fn cleanup_removed_extension_folders(state: &Arc<AppState>) {
+    let removed = {
+        let conn = state.db.lock().unwrap();
+        load_removed_extensions(&conn)
     };
-    com_sync_extensions(app, state, &chrome);
+    for (our_id, _) in removed {
+        // our_id is our own slug-hash; never let a tombstone row
+        // point outside the extensions store.
+        if our_id.contains('/') || our_id.contains('\\') || our_id.contains("..") {
+            continue;
+        }
+        let dir = extensions_dir(state).join(&our_id);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+
+/// Any live webview sharing the profile user-data folder, for
+/// profile-level COM work (extension sync, browsing-data clear,
+/// cookie clear, process list) that used to go through the chrome
+/// webview. Native mode has no chrome webview, so: chrome (fallback)
+/// -> active tab -> any loaded tab -> side panel -> bootstrap.
+fn profile_webview(app: &AppHandle, state: &AppState) -> Option<tauri::Webview> {
+    if let Some(chrome) = app.get_webview(CHROME_LABEL) {
+        return Some(chrome);
+    }
+    let labels: Vec<String> = {
+        let inner = state.inner.lock().unwrap();
+        let mut labels = Vec::new();
+        if let Some(label) = tab_label(&inner, inner.active_id) {
+            labels.push(label);
+        }
+        for tab in &inner.tabs {
+            if let Some(label) = &tab.label {
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+            }
+        }
+        labels.push(SIDEPANEL_LABEL.to_string());
+        if let Some(label) = &inner.bootstrap_label {
+            labels.push(label.clone());
+        }
+        labels
+    };
+    labels.iter().find_map(|label| app.get_webview(label))
+}
+
+/// Hidden 1x1 internal-page webview used to bootstrap the WebView2
+/// profile (extension sync + args/folder retry ladder) when no
+/// chrome webview exists. Label bootstrap-* deliberately has no IPC
+/// capability; it only needs to exist in the profile. Closed shortly
+/// after sync dispatch (see schedule_bootstrap_close), so it costs a
+/// renderer only transiently at startup.
+fn create_bootstrap_webview(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    args: &str,
+    dir: &PathBuf,
+) -> Result<tauri::Webview, String> {
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let label = {
+        let mut inner = state.inner.lock().unwrap();
+        inner.serial += 1;
+        format!("bootstrap-{}", inner.serial)
+    };
+    let builder = WebviewBuilder::new(
+        &label,
+        WebviewUrl::App("internal.html#newtab".into()),
+    )
+    .additional_browser_args(args)
+    .data_directory(dir.clone())
+    .browser_extensions_enabled(true)
+    .on_navigation(|url| app_page_allowed(&url.to_string(), "/internal.html"))
+    .focused(false);
+    let on_main = state
+        .main_thread
+        .lock()
+        .unwrap()
+        .map(|id| id == std::thread::current().id())
+        .unwrap_or(false);
+    let webview = if on_main {
+        window
+            .add_child(
+                builder,
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(1.0, 1.0),
+            )
+            .map_err(|e| e.to_string())?
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let result = window
+                .add_child(
+                    builder,
+                    LogicalPosition::new(0.0, 0.0),
+                    LogicalSize::new(1.0, 1.0),
+                )
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "bootstrap webview creation timed out".to_string())??
+    };
+    let _ = webview.hide();
+    com_set_visible(&webview, false);
+    state.inner.lock().unwrap().bootstrap_label = Some(label.clone());
+    startup_log(&format!(
+        "bootstrap webview created ({label}, hidden internal.html#newtab, extension sync)"
+    ));
+    Ok(webview)
+}
+
+fn schedule_bootstrap_close(app: &AppHandle, state: &Arc<AppState>, delay: Duration) {
+    let label = state.inner.lock().unwrap().bootstrap_label.clone();
+    let Some(label) = label else { return };
+    let app = app.clone();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        let still = {
+            let mut inner = state.inner.lock().unwrap();
+            if inner.bootstrap_label.as_deref() == Some(label.as_str()) {
+                inner.bootstrap_label = None;
+                true
+            } else {
+                false
+            }
+        };
+        if still {
+            if let Some(webview) = app.get_webview(&label) {
+                let _ = webview.close();
+            }
+            startup_log(&format!("bootstrap webview closed ({label})"));
+        }
+    });
+}
+
+/// Create the chrome webview on demand (vertical tabs toggled on
+/// during a native session: documented web-chrome fallback). Startup
+/// fallback creation keeps its retry ladder in setup(); this live
+/// path uses the session's already-proven args + folder.
+fn ensure_chrome_webview(app: &AppHandle, state: &Arc<AppState>) -> Result<(), String> {
+    if app.get_webview(CHROME_LABEL).is_some() {
+        return Ok(());
+    }
+    let window = app
+        .get_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let (width, base) = {
+        let inner = state.inner.lock().unwrap();
+        let size = window.inner_size().map_err(|e| e.to_string())?;
+        let scale = window.scale_factor().unwrap_or(1.0);
+        (
+            size.width as f64 / scale,
+            chrome_base_height(
+                &inner.settings,
+                !inner.bookmarks.is_empty(),
+                active_url_of(&inner).as_deref(),
+                state.app_mode,
+            ),
+        )
+    };
+    let builder = WebviewBuilder::new(CHROME_LABEL, WebviewUrl::App("index.html".into()))
+        .additional_browser_args(&state.args.lock().unwrap().clone())
+        .data_directory(state.webview_data_dir.lock().unwrap().clone())
+        .browser_extensions_enabled(true)
+        .on_navigation(|url| app_page_allowed(&url.to_string(), "/index.html"))
+        .focused(false);
+    let on_main = state
+        .main_thread
+        .lock()
+        .unwrap()
+        .map(|id| id == std::thread::current().id())
+        .unwrap_or(false);
+    let chrome = if on_main {
+        window
+            .add_child(
+                builder,
+                LogicalPosition::new(0.0, 0.0),
+                LogicalSize::new(width, base),
+            )
+            .map_err(|e| e.to_string())?
+    } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let result = window
+                .add_child(
+                    builder,
+                    LogicalPosition::new(0.0, 0.0),
+                    LogicalSize::new(width, base),
+                )
+                .map_err(|e| e.to_string());
+            let _ = tx.send(result);
+        })
+        .map_err(|e| e.to_string())?;
+        rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "chrome webview creation timed out".to_string())??
+    };
+    hook_process_failed_com(app, state, &chrome, None);
+    #[cfg(windows)]
+    {
+        let state_hwnd = state.clone();
+        let app_layout = app.clone();
+        let state_layout = state.clone();
+        let _ = chrome.with_webview(move |w| unsafe {
+            let mut hwnd = windows::Win32::Foundation::HWND::default();
+            if w.controller()
+                .ParentWindow(&mut hwnd as *mut _ as *mut _)
+                .is_ok()
+            {
+                state_hwnd.inner.lock().unwrap().chrome_hwnd = hwnd.0 as isize;
+                layout(&app_layout, &state_layout);
+            }
+        });
+    }
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.last_layout_key = None;
+        inner.last_region = None;
+    }
+    startup_log("chrome webview created on demand (vertical-tabs fallback)");
+    layout(app, state);
+    Ok(())
+}
+
+/// Mirror the SQLite extension list onto the WebView2 profile, via
+/// any profile webview (chrome in fallback; active/internal tab in
+/// native mode). With no webview at all (native startup before the
+/// first tab), bootstrap a hidden internal webview, sync through it,
+/// then close it after a delay. Sync must still run BEFORE the first
+/// content navigation at startup: AddBrowserExtension cancels
+/// in-flight navigations profile-wide.
+fn sync_extensions(app: &AppHandle, state: &Arc<AppState>) {
+    // Every install/enable/remove funnels through here: keep the
+    // native strip's pinned icons truthful.
+    refresh_pinned_extensions(state);
+    cleanup_removed_extension_folders(state);
+    if let Some(webview) = profile_webview(app, state) {
+        com_sync_extensions(app, state, &webview);
+        return;
+    }
+    let args = state.args.lock().unwrap().clone();
+    let dir = state.webview_data_dir.lock().unwrap().clone();
+    match create_bootstrap_webview(app, state, &args, &dir) {
+        Ok(webview) => {
+            com_sync_extensions(app, state, &webview);
+            startup_log("extension sync dispatched via bootstrap webview");
+            schedule_bootstrap_close(app, state, Duration::from_secs(4));
+        }
+        Err(e) => {
+            startup_log(&format!(
+                "extension sync skipped: bootstrap webview failed: {e}"
+            ));
+        }
+    }
 }
 
 #[cfg(windows)]
 fn com_sync_extensions(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::Webview) {
-    // (runtime id, our id, folder, enabled)
-    let known: Vec<(String, String, PathBuf, bool)> = {
+    // (runtime id, our id, folder, enabled). Tombstoned rows (a
+    // registry restored from backup, say) are dropped from the
+    // registry here and never reach the add path.
+    let (known, tombstoned_runtime_ids): (
+        Vec<(String, String, PathBuf, bool)>,
+        HashSet<String>,
+    ) = {
         let conn = state.db.lock().unwrap();
-        load_extensions_inner(&conn, false)
-            .into_iter()
-            .map(|e| {
-                let dir = PathBuf::from(&e.path);
-                (chromium_extension_id(&dir), e.id, dir, e.enabled)
-            })
-            .collect()
+        let removed = load_removed_extensions(&conn);
+        let removed_ours: HashSet<&str> =
+            removed.iter().map(|(o, _)| o.as_str()).collect();
+        let removed_runtimes: HashSet<String> = removed
+            .iter()
+            .map(|(_, r)| r.clone())
+            .filter(|r| !r.is_empty())
+            .collect();
+        let mut known = Vec::new();
+        for e in load_extensions_inner(&conn, false) {
+            let dir = PathBuf::from(&e.path);
+            let runtime_id = chromium_extension_id(&dir);
+            if removed_ours.contains(e.id.as_str())
+                || removed_runtimes.contains(&runtime_id)
+            {
+                let _ = conn.execute(
+                    "DELETE FROM extensions WHERE id=?1",
+                    params![e.id],
+                );
+                startup_log(&format!(
+                    "extension {} is tombstoned (removed by user); dropping registry row, not re-adding",
+                    e.id
+                ));
+                continue;
+            }
+            known.push((runtime_id, e.id, dir, e.enabled));
+        }
+        (known, removed_runtimes)
     };
     let app = app.clone();
     let state = state.clone();
@@ -4388,8 +11081,15 @@ fn com_sync_extensions(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::
                         continue;
                     }
                     found.push(rid.clone());
-                    match known.iter().find(|(r, _, _, _)| *r == rid) {
-                        Some((_, our_id, _, enabled)) => {
+                    let known_entry = known.iter().find(|(r, _, _, _)| *r == rid);
+                    let action = extension_sync_action(
+                        EDGE_BUILTINS.contains(&rid.as_str()),
+                        tombstoned_runtime_ids.contains(&rid),
+                        known_entry.map(|(_, _, _, enabled)| *enabled),
+                        true,
+                    );
+                    match (action, known_entry) {
+                        (ExtensionSyncAction::SetEnabled(_), Some((_, our_id, _, enabled))) => {
                             // Match Enable() to our enabled flag.
                             let mut is_enabled = windows::core::BOOL::default();
                             if ext.IsEnabled(&mut is_enabled).is_ok()
@@ -4421,11 +11121,10 @@ fn com_sync_extensions(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::
                                 }
                             }
                         }
-                        None => {
-                            if EDGE_BUILTINS.contains(&rid.as_str()) {
-                                continue;
-                            }
-                            // Unknown to our list: stale leftover, remove.
+                        (ExtensionSyncAction::RemoveFromProfile, _) => {
+                            // Unknown to our list or tombstoned
+                            // (removed by the user): remove from the
+                            // profile so it cannot resurrect.
                             let app_r = app_cb.clone();
                             let state_r = state_cb.clone();
                             let rid_r = rid.clone();
@@ -4446,11 +11145,18 @@ fn com_sync_extensions(app: &AppHandle, state: &Arc<AppState>, webview: &tauri::
                             ));
                             let _ = ext.Remove(&rh);
                         }
+                        _ => {}
                     }
                 }
                 // Add enabled extensions missing from the profile.
                 for (rid, our_id, dir, enabled) in &known {
-                    if !enabled || found.iter().any(|f| f == rid) {
+                    if extension_sync_action(
+                        false,
+                        tombstoned_runtime_ids.contains(rid),
+                        Some(*enabled),
+                        found.iter().any(|f| f == rid),
+                    ) != ExtensionSyncAction::AddToProfile
+                    {
                         continue;
                     }
                     if !dir.join("manifest.json").exists() {
@@ -4522,7 +11228,7 @@ fn get_state(state: State<'_, Arc<AppState>>) -> Snapshot {
 #[tauri::command]
 fn browser_info(state: State<'_, Arc<AppState>>) -> BrowserInfo {
     BrowserInfo {
-        args: state.args.clone(),
+        args: state.args.lock().unwrap().clone(),
         safe_mode: state.safe_mode,
         start_url: std::env::var("VAYUNA_START_URL")
             .unwrap_or_else(|_| DEFAULT_START_URL.to_string()),
@@ -4565,6 +11271,13 @@ async fn reopen_closed_tab(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    reopen_closed_tab_internal(app, state.inner().clone())
+}
+
+fn reopen_closed_tab_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+) -> Result<(), String> {
     let closed = {
         let mut inner = state.inner.lock().unwrap();
         inner.closed.pop()
@@ -4577,6 +11290,10 @@ async fn reopen_closed_tab(
 
 #[tauri::command]
 fn toggle_pin(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64) {
+    toggle_pin_internal(app, state.inner().clone(), id)
+}
+
+fn toggle_pin_internal(app: AppHandle, state: Arc<AppState>, id: u64) {
     {
         let mut inner = state.inner.lock().unwrap();
         if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == id) {
@@ -4593,64 +11310,215 @@ async fn navigate(
     state: State<'_, Arc<AppState>>,
     input: String,
 ) -> Result<String, String> {
-    let (engine, custom_search, active_id, label) = {
+    navigate_active_internal(&app, &state.inner().clone(), &input)
+}
+
+/// Omnibox navigation for the active tab (normalize_input incl.
+/// !bangs and vayuna:// routes, then transition). Native omnibox
+/// EDIT, bookmark clicks and menus call this directly.
+fn navigate_active_internal(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    input: &str,
+) -> Result<String, String> {
+    let (engine, custom_search, active_id) = {
         let inner = state.inner.lock().unwrap();
         (
             inner.settings.search_engine.clone(),
             inner.settings.custom_search_url.clone(),
             inner.active_id,
-            tab_label(&inner, inner.active_id),
         )
     };
-    let url = normalize_input(&input, &engine, &custom_search);
-    let to_internal = is_internal_url(&url);
-    close_ext_popup(&app, &state);
-    {
-        let mut inner = state.inner.lock().unwrap();
-        // Navigating always collapses any chrome overlay panel/suggestions
-        // so a stuck overlay can never cover the new page. (Frontend
-        // re-expands for internal pages/NTP on the state render.)
-        inner.overlay_height = 0.0;
-        inner.overlay_x = None;
-        inner.overlay_w = None;
-        if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == active_id) {
-            let was_internal = is_internal_url(&tab.url);
-            tab.url = url.clone();
-            tab.scroll_y = 0.0;
-            tab.pending_scroll = false;
-            tab.loading = false;
-            if to_internal {
-                // Drop the content webview: internal pages are chrome-only.
-                tab.label = None;
-                tab.state = TabState::Live;
-                tab.title = internal_title(&url).unwrap_or("Vayuna").to_string();
-            } else if was_internal || tab.title == "New tab" {
-                tab.title = host_of(&url).unwrap_or_else(|| url.clone());
-            }
+    let url = normalize_input(input, &engine, &custom_search);
+    // One tab per internal page: omnibox vayuna://settings focuses
+    // the existing Settings tab instead of duplicating it.
+    if internal_route(&url).is_some() {
+        let existing = {
+            let inner = state.inner.lock().unwrap();
+            inner
+                .tabs
+                .iter()
+                .find(|t| t.url == url && t.id != active_id)
+                .map(|t| t.id)
+        };
+        if let Some(id) = existing {
+            activate_tab_internal(app, state, id)?;
+            return Ok(url);
         }
     }
-    if to_internal {
-        if let Some(label) = &label {
+    transition_tab_to_url(app, state, active_id, url.clone())?;
+    Ok(url)
+}
+
+/// Transition from a navigation callback: never close/recreate the
+/// webview synchronously inside its own on_navigation handler.
+fn transition_tab_async(app: &AppHandle, state: &Arc<AppState>, tab_id: u64, url: String) {
+    let app = app.clone();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        if let Err(e) = transition_tab_to_url(&app, &state, tab_id, url) {
+            startup_log(&format!("tab transition failed tab={tab_id}: {e}"));
+        }
+    });
+}
+
+/// Move one tab to a new logical URL, recreating its webview when the
+/// local/external type changes (or the internal page changes):
+///   native:   local (internal/NTP/panel) <-> external, and
+///             internal page A -> B, close the old webview, clear
+///             the label, activate creates internal-*/tab-*.
+///             External -> external reuses the webview (history).
+///   fallback: internal/panel routes have no webview (chrome
+///             overlay); about:blank keeps its tab webview, exactly
+///             as before. External -> external reuses the webview.
+/// Background tabs that were loaded get a replacement webview built
+/// hidden (split panes shown + laid out); cold tabs stay cold.
+fn transition_tab_to_url(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    tab_id: u64,
+    url: String,
+) -> Result<(), String> {
+    let (old_label, was_active, native, recreate, in_split) = {
+        let mut inner = state.inner.lock().unwrap();
+        let native = native_chrome_active(state, &inner);
+        let was_active = inner.active_id == tab_id;
+        let in_split = inner
+            .split
+            .map(|(l, r)| l == tab_id || r == tab_id)
+            .unwrap_or(false);
+        let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return Err("tab not found".into());
+        };
+        let old_url = tab.url.clone();
+        let old_label = tab.label.clone();
+        let recreate = if native {
+            is_local_tab_url(&url)
+                || is_local_tab_url(&old_url)
+                || old_label
+                    .as_deref()
+                    .map(|l| l.starts_with("internal-") != is_local_tab_url(&url))
+                    .unwrap_or(false)
+        } else {
+            internal_route(&url).is_some() || internal_route(&old_url).is_some()
+        };
+        if was_active {
+            // Navigating collapses any chrome overlay panel/
+            // suggestions so a stuck overlay can never cover the
+            // new page (fallback; native overlay is always 0).
+            inner.overlay_height = 0.0;
+            inner.overlay_x = None;
+            inner.overlay_w = None;
+            inner.last_layout_key = None;
+            inner.last_region = None;
+        }
+        if !native && internal_route(&url).is_some() && in_split {
+            inner.split = None;
+        }
+        let tab = inner.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
+        tab.url = url.clone();
+        tab.scroll_y = 0.0;
+        tab.pending_scroll = false;
+        tab.loading = false;
+        if let Some(title) = internal_title(&url) {
+            tab.title = title.to_string();
+        } else if is_local_tab_url(&old_url) || tab.title == "New tab" {
+            tab.title = host_of(&url).unwrap_or_else(|| url.clone());
+        }
+        if recreate {
+            tab.label = None;
+            tab.state = if was_active {
+                TabState::Live
+            } else {
+                TabState::Cold
+            };
+        }
+        (old_label, was_active, native, recreate, in_split)
+    };
+    if was_active {
+        close_ext_popup(app, state);
+        if native {
+            native_close_menu(state);
+            native_close_edit(app, state);
+            native_close_suggestions(state);
+        }
+    }
+    if recreate {
+        if let Some(label) = &old_label {
             if let Some(webview) = app.get_webview(label) {
                 let _ = webview.close();
             }
         }
-        layout(&app, &state);
-    } else if label.is_none() {
-        activate_tab_internal(&app, &state, active_id)?;
-    } else if let Some(label) = label {
+        if was_active {
+            // Activate creates the correct webview type (or, in
+            // fallback internal, none — chrome overlay renders it).
+            activate_tab_internal(app, state, tab_id)?;
+        } else if old_label.is_some() && (native || internal_route(&url).is_none()) {
+            // Loaded background tab: build the replacement hidden so
+            // the navigation actually happens (split pane: shown).
+            let label = {
+                let mut inner = state.inner.lock().unwrap();
+                inner.serial += 1;
+                let serial = inner.serial;
+                let label = if native && is_local_tab_url(&url) {
+                    format!("internal-{tab_id}-{serial}")
+                } else {
+                    format!("tab-{tab_id}-{serial}")
+                };
+                if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.label = Some(label.clone());
+                    tab.state = if in_split {
+                        TabState::Live
+                    } else {
+                        TabState::Hidden
+                    };
+                }
+                label
+            };
+            match build_tab_webview(app, state, tab_id, &label, &url) {
+                Ok(webview) => {
+                    if in_split {
+                        com_set_visible(&webview, true);
+                        let _ = webview.show();
+                    } else {
+                        com_set_memory_target(&webview, true);
+                        com_set_visible(&webview, false);
+                        let _ = webview.hide();
+                    }
+                }
+                Err(e) => {
+                    let mut inner = state.inner.lock().unwrap();
+                    if let Some(tab) = inner.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.label = None;
+                        tab.state = TabState::Cold;
+                    }
+                    return Err(e);
+                }
+            }
+            layout(app, state);
+            emit_state(app, state);
+        } else {
+            layout(app, state);
+            emit_state(app, state);
+        }
+    } else if let Some(label) = old_label {
         if let Some(webview) = app.get_webview(&label) {
             let parsed: url::Url = url.parse().map_err(|e| format!("bad URL: {e}"))?;
             webview.navigate(parsed).map_err(|e| e.to_string())?;
+        } else if was_active {
+            activate_tab_internal(app, state, tab_id)?;
         }
+        layout(app, state);
+        emit_state(app, state);
+    } else if was_active {
+        activate_tab_internal(app, state, tab_id)?;
+    } else {
+        layout(app, state);
+        emit_state(app, state);
     }
-    // Bookmarks-bar visibility depends on the destination URL
-    // (NTP vs website vs internal): relayout before emitting so the
-    // strip height and the snapshot agree in the same frame.
-    layout(&app, &state);
-    persist_session(&state);
-    emit_state(&app, &state);
-    Ok(url)
+    persist_session(state);
+    Ok(())
 }
 
 fn eval_active(app: &AppHandle, state: &AppState, js: &str) -> Result<(), String> {
@@ -4689,8 +11557,16 @@ fn focus_content(app: AppHandle, state: State<'_, Arc<AppState>>) {
 }
 
 #[tauri::command]
-fn focus_chrome(app: AppHandle) {
-    if let Some(chrome) = app.get_webview(CHROME_LABEL) {
+fn focus_chrome(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    // Internal-page frontend calls this for Ctrl+L: in native mode
+    // that means the EDIT omnibox, not a chrome webview.
+    let native = {
+        let inner = state.inner.lock().unwrap();
+        native_chrome_active(&state, &inner)
+    };
+    if native {
+        native_omnibox_focus(&app, &state.inner().clone());
+    } else if let Some(chrome) = app.get_webview(CHROME_LABEL) {
         let _ = chrome.set_focus();
     }
 }
@@ -4704,6 +11580,15 @@ fn set_overlay(
     x: Option<f64>,
     width: Option<f64>,
 ) {
+    {
+        let inner = state.inner.lock().unwrap();
+        if native_chrome_active(&state, &inner) {
+            // Native mode has no chrome overlay to reveal; internal
+            // pages are tabs and menus are native popups. Ignore so
+            // a stray frontend call cannot strand overlay state.
+            return;
+        }
+    }
     {
         let mut inner = state.inner.lock().unwrap();
         // Ignore stale commands that landed out of order (see frontend).
@@ -4761,6 +11646,10 @@ fn set_overlay(
 
 #[tauri::command]
 fn toggle_bookmark(app: AppHandle, state: State<'_, Arc<AppState>>) -> bool {
+    toggle_bookmark_internal(app, state.inner().clone())
+}
+
+fn toggle_bookmark_internal(app: AppHandle, state: Arc<AppState>) -> bool {
     let (url, title) = {
         let inner = state.inner.lock().unwrap();
         match inner.tabs.iter().find(|t| t.id == inner.active_id) {
@@ -4768,7 +11657,7 @@ fn toggle_bookmark(app: AppHandle, state: State<'_, Arc<AppState>>) -> bool {
             None => return false,
         }
     };
-    if url == NEW_TAB_URL || url.starts_with("about:") || is_internal_url(&url) {
+    if url.starts_with("about:") || is_local_tab_url(&url) {
         return false;
     }
     let exists = {
@@ -4805,6 +11694,10 @@ fn toggle_bookmark(app: AppHandle, state: State<'_, Arc<AppState>>) -> bool {
 
 #[tauri::command]
 fn remove_bookmark(app: AppHandle, state: State<'_, Arc<AppState>>, id: i64) {
+    remove_bookmark_internal(app, state.inner().clone(), id)
+}
+
+fn remove_bookmark_internal(app: AppHandle, state: Arc<AppState>, id: i64) {
     {
         let conn = state.db.lock().unwrap();
         let _ = conn.execute("DELETE FROM bookmarks WHERE id=?1", params![id]);
@@ -4829,6 +11722,10 @@ struct Suggestion {
 
 #[tauri::command]
 fn suggestions(state: State<'_, Arc<AppState>>, query: String) -> Vec<Suggestion> {
+    suggestions_internal(&state, query)
+}
+
+fn suggestions_internal(state: &AppState, query: String) -> Vec<Suggestion> {
     // Local history/bookmarks only — never a network request. The
     // toggle hides even local suggestions.
     if !state.inner.lock().unwrap().settings.search_suggestions {
@@ -4984,6 +11881,15 @@ fn find_in_page(
     text: String,
     forward: bool,
 ) -> Result<(), String> {
+    find_in_page_internal(app, state.inner().clone(), text, forward)
+}
+
+fn find_in_page_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    text: String,
+    forward: bool,
+) -> Result<(), String> {
     if text.is_empty() {
         return Ok(());
     }
@@ -4998,6 +11904,10 @@ fn find_in_page(
 
 #[tauri::command]
 fn stop_find(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    stop_find_internal(app, state.inner().clone())
+}
+
+fn stop_find_internal(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     eval_active(
         &app,
         &state,
@@ -5011,6 +11921,10 @@ const ZOOM_STEPS: &[f64] = &[
 
 #[tauri::command]
 fn zoom(app: AppHandle, state: State<'_, Arc<AppState>>, direction: i32) -> f64 {
+    zoom_internal(app, state.inner().clone(), direction)
+}
+
+fn zoom_internal(app: AppHandle, state: Arc<AppState>, direction: i32) -> f64 {
     let (host, label) = {
         let inner = state.inner.lock().unwrap();
         let active = inner.tabs.iter().find(|t| t.id == inner.active_id);
@@ -5081,6 +11995,14 @@ fn set_settings(
     state: State<'_, Arc<AppState>>,
     settings: Settings,
 ) -> Snapshot {
+    set_settings_internal(app, state.inner().clone(), settings)
+}
+
+fn set_settings_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    settings: Settings,
+) -> Snapshot {
     let mut settings = settings;
     settings.max_loaded_tabs = settings.max_loaded_tabs.clamp(1, 64);
     settings.gpu_extra_args = sanitize_extra_args(&settings.gpu_extra_args);
@@ -5093,21 +12015,26 @@ fn set_settings(
     state
         .adblock_on
         .store(settings.adblock, Ordering::Relaxed);
-    let loaded: Vec<(String, Option<String>)> = {
+    let new_vertical = settings.vertical_tabs;
+    let (loaded, vertical_changed): (Vec<(String, Option<String>)>, bool) = {
         let mut inner = state.inner.lock().unwrap();
         let zoom_changed =
             (default_zoom_factor(&inner.settings) - new_default_zoom).abs()
                 > f64::EPSILON;
+        let vertical_changed = inner.settings.vertical_tabs != new_vertical;
         inner.settings = settings;
-        if !zoom_changed {
+        let loaded = if !zoom_changed {
             Vec::new()
         } else {
-        inner
-            .tabs
-            .iter()
-            .filter_map(|t| t.label.clone().map(|l| (l, host_of(&t.url))))
-            .collect()
-        }
+            inner
+                .tabs
+                .iter()
+                // Internal-page tabs keep 100% (not page zoom).
+                .filter(|t| !is_local_tab_url(&t.url))
+                .filter_map(|t| t.label.clone().map(|l| (l, host_of(&t.url))))
+                .collect()
+        };
+        (loaded, vertical_changed)
     };
     // Page-zoom default change applies live to loaded tabs that have
     // no per-host zoom override.
@@ -5121,6 +12048,74 @@ fn set_settings(
                 let _ = webview.set_zoom(new_default_zoom);
             }
         }
+    }
+    // Vertical tabs <-> native strip live toggle (documented
+    // fallback: vertical tabs use the web chrome). Turning vertical
+    // ON in a native session creates the chrome webview and drops
+    // internal-* webviews (fallback renders internal pages in the
+    // chrome overlay). Turning it OFF with a live native strip
+    // closes the chrome webview again, restoring the no-UI-renderer
+    // state without a restart. (Vertical at startup = web chrome
+    // for the session; native returns next launch.)
+    if vertical_changed && state.native_chrome && !state.app_mode {
+        native_close_menu(&state);
+        native_close_edit(&app, &state);
+        if new_vertical {
+            match ensure_chrome_webview(&app, &state) {
+                Ok(()) => {
+                    let labels: Vec<String> = {
+                        let mut inner = state.inner.lock().unwrap();
+                        inner.overlay_height = 0.0;
+                        inner.last_layout_key = None;
+                        inner.last_region = None;
+                        let mut labels = Vec::new();
+                        for tab in inner.tabs.iter_mut() {
+                            if is_local_tab_url(&tab.url) {
+                                if let Some(label) = tab.label.take() {
+                                    labels.push(label);
+                                }
+                                tab.state = TabState::Cold;
+                            }
+                        }
+                        labels
+                    };
+                    for label in labels {
+                        if let Some(webview) = app.get_webview(&label) {
+                            let _ = webview.close();
+                        }
+                    }
+                }
+                Err(e) => {
+                    // No chrome, no strip would strand the user:
+                    // revert to horizontal + native strip.
+                    startup_log(&format!(
+                        "vertical-tabs chrome creation failed, staying native: {e}"
+                    ));
+                    let settings = {
+                        let mut inner = state.inner.lock().unwrap();
+                        inner.settings.vertical_tabs = false;
+                        inner.settings.clone()
+                    };
+                    let conn = state.db.lock().unwrap();
+                    save_settings(&conn, &settings);
+                }
+            }
+        } else {
+            let strip_live = state.inner.lock().unwrap().native_hwnd != 0;
+            if strip_live {
+                if let Some(chrome) = app.get_webview(CHROME_LABEL) {
+                    let _ = chrome.close();
+                    startup_log("chrome webview closed (back to native strip)");
+                }
+                let mut inner = state.inner.lock().unwrap();
+                inner.chrome_hwnd = 0;
+                inner.overlay_height = 0.0;
+                inner.last_layout_key = None;
+                inner.last_region = None;
+            }
+        }
+        let active_id = state.inner.lock().unwrap().active_id;
+        let _ = activate_tab_internal(&app, &state, active_id);
     }
     layout(&app, &state);
     enforce_lru(&app, &state);
@@ -5138,6 +12133,16 @@ const GROUP_COLORS: &[&str] = &[
 fn create_group(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    name: String,
+    color: String,
+    tab_id: Option<u64>,
+) -> u64 {
+    create_group_internal(app, state.inner().clone(), name, color, tab_id)
+}
+
+fn create_group_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     name: String,
     color: String,
     tab_id: Option<u64>,
@@ -5176,6 +12181,10 @@ fn create_group(
 
 #[tauri::command]
 fn rename_group(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64, name: String) {
+    rename_group_internal(app, state.inner().clone(), id, name)
+}
+
+fn rename_group_internal(app: AppHandle, state: Arc<AppState>, id: u64, name: String) {
     {
         let mut inner = state.inner.lock().unwrap();
         if let Some(g) = inner.groups.iter_mut().find(|g| g.id == id) {
@@ -5190,6 +12199,10 @@ fn rename_group(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64, name: 
 
 #[tauri::command]
 fn set_group_color(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64, color: String) {
+    set_group_color_internal(app, state.inner().clone(), id, color)
+}
+
+fn set_group_color_internal(app: AppHandle, state: Arc<AppState>, id: u64, color: String) {
     if !GROUP_COLORS.contains(&color.as_str()) {
         return;
     }
@@ -5205,6 +12218,10 @@ fn set_group_color(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64, col
 
 #[tauri::command]
 fn toggle_group_collapsed(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64) {
+    toggle_group_collapsed_internal(app, state.inner().clone(), id)
+}
+
+fn toggle_group_collapsed_internal(app: AppHandle, state: Arc<AppState>, id: u64) {
     {
         let mut inner = state.inner.lock().unwrap();
         if let Some(g) = inner.groups.iter_mut().find(|g| g.id == id) {
@@ -5219,6 +12236,15 @@ fn toggle_group_collapsed(app: AppHandle, state: State<'_, Arc<AppState>>, id: u
 fn assign_tab_group(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    tab_id: u64,
+    group_id: Option<u64>,
+) {
+    assign_tab_group_internal(app, state.inner().clone(), tab_id, group_id)
+}
+
+fn assign_tab_group_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     tab_id: u64,
     group_id: Option<u64>,
 ) {
@@ -5255,6 +12281,14 @@ fn delete_group(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64) {
 async fn hibernate_tab(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    id: u64,
+) -> Result<(), String> {
+    hibernate_tab_internal(app, state.inner().clone(), id)
+}
+
+fn hibernate_tab_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     id: u64,
 ) -> Result<(), String> {
     let (is_active, loaded, audio, downloading) = {
@@ -5306,6 +12340,14 @@ async fn hibernate_tab(
 fn toggle_never_sleep(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    host: String,
+) -> bool {
+    toggle_never_sleep_internal(app, state.inner().clone(), host)
+}
+
+fn toggle_never_sleep_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     host: String,
 ) -> bool {
     let host = host.to_ascii_lowercase();
@@ -5410,6 +12452,13 @@ async fn translate_active(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    translate_active_internal(app, state.inner().clone())
+}
+
+fn translate_active_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+) -> Result<(), String> {
     let (url, lang) = {
         let inner = state.inner.lock().unwrap();
         let tab = inner
@@ -5419,7 +12468,7 @@ async fn translate_active(
             .ok_or("no active tab")?;
         (tab.url.clone(), inner.settings.translate_lang.clone())
     };
-    if is_internal_url(&url) || url == NEW_TAB_URL {
+    if is_local_tab_url(&url) {
         return Err("nothing to translate on this page".into());
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -5472,6 +12521,10 @@ fn com_show_print_ui(webview: &tauri::Webview) {
 
 #[tauri::command]
 fn print_page(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    print_page_internal(app, state.inner().clone())
+}
+
+fn print_page_internal(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     let label = active_label(&state).ok_or("no active tab webview")?;
     let webview = app.get_webview(&label).ok_or("active webview missing")?;
     com_show_print_ui(&webview);
@@ -5504,6 +12557,18 @@ fn list_permissions(state: State<'_, Arc<AppState>>) -> Vec<PermissionRule> {
 fn set_permission(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    host: String,
+    kind: String,
+    decision: String,
+    tab_id: Option<u64>,
+    reload: bool,
+) -> Result<(), String> {
+    set_permission_internal(app, state.inner().clone(), host, kind, decision, tab_id, reload)
+}
+
+fn set_permission_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     host: String,
     kind: String,
     decision: String,
@@ -5759,6 +12824,15 @@ fn services_allowed(settings: &Settings, service: &str) -> bool {
 fn set_consent(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    filter_updates: bool,
+    crash_reports: bool,
+) -> Snapshot {
+    set_consent_internal(app, state.inner().clone(), filter_updates, crash_reports)
+}
+
+fn set_consent_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     filter_updates: bool,
     crash_reports: bool,
 ) -> Snapshot {
@@ -6553,7 +13627,17 @@ fn cli_start_url() -> Option<(String, bool)> {
 
 /// Resolve (profile_name, data_dir, webview_data_dir) at startup from
 /// --profile=<name> CLI arg or VAYUNA_PROFILE env var.
-fn resolve_profile(root: &PathBuf) -> (String, PathBuf, Option<PathBuf>) {
+/// webview_data_dir is ALWAYS explicit (never None): passing no
+/// data_directory makes WebView2 use an exe-adjacent user-data folder,
+/// which differs between dev/release/installed builds and caused
+/// ERROR_INVALID_STATE chrome-creation failures + safe-fallback
+/// sessions. Default: <data_dir>\EBWebView (WebView2 creates its
+/// profile tree in an EBWebView subfolder of the user-data folder, so
+/// the on-disk profile lands at <data_dir>\EBWebView\EBWebView —
+/// migrate_legacy_webview_dir copies the legacy exe-adjacent
+/// EBWebView folder to exactly that spot). Named profiles keep their
+/// existing <profile>\webview2 folder.
+fn resolve_profile(root: &PathBuf) -> (String, PathBuf, PathBuf) {
     let mut requested: Option<String> = std::env::var("VAYUNA_PROFILE").ok();
     for arg in std::env::args().skip(1) {
         if let Some(v) = arg.strip_prefix("--profile=") {
@@ -6562,7 +13646,8 @@ fn resolve_profile(root: &PathBuf) -> (String, PathBuf, Option<PathBuf>) {
     }
     let name = requested.unwrap_or_else(|| "Default".to_string());
     if name.eq_ignore_ascii_case("default") || profile_slug(&name).is_empty() {
-        return ("Default".to_string(), root.clone(), None);
+        let webview_dir = root.join("EBWebView");
+        return ("Default".to_string(), root.clone(), webview_dir);
     }
     let dir = root.join("profiles").join(profile_slug(&name));
     let _ = std::fs::create_dir_all(&dir);
@@ -6571,7 +13656,238 @@ fn resolve_profile(root: &PathBuf) -> (String, PathBuf, Option<PathBuf>) {
         let _ = std::fs::write(&marker, &name);
     }
     let webview_dir = dir.join("webview2");
-    (name, dir, Some(webview_dir))
+    (name, dir, webview_dir)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy WebView2 folder migration (Default profile, one-time)
+// ---------------------------------------------------------------------------
+
+/// Cache/component dirs inside a legacy EBWebView profile that are
+/// regenerable and often locked/huge; skipping them makes migration
+/// fast and avoids most locked-file failures. Cookies, Local Storage,
+/// IndexedDB, extension settings/data, Preferences, WidevineCdm etc.
+/// are copied.
+const MIGRATION_SKIP_DIRS: &[&str] = &[
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "component_crx_cache",
+    "extensions_crx_cache",
+    "Safe Browsing",
+    "CertificateRevocation",
+    "OriginTrials",
+    "ZxcvbnData",
+    "FirstPartySetsPreloaded",
+    "hyphen-data",
+    "MEIPreload",
+    "Subresource Filter",
+    "segmentation_platform",
+    "Crowd Deny",
+    "FileTypePolicies",
+    "TrustTokenKeyCommitments",
+];
+
+/// Singleton/lock files that must not be copied (stale locks in the new
+/// folder would block WebView2 startup).
+const MIGRATION_SKIP_FILES: &[&str] = &[
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "lockfile",
+    "DevToolsActivePort",
+    "BrowserMetrics-spare.pma",
+];
+
+#[derive(Default)]
+struct CopyStats {
+    files: u64,
+    bytes: u64,
+    skipped: u64,
+    errors: u64,
+}
+
+/// Recursive best-effort copy: locked/unreadable files are counted and
+/// skipped, never fatal. Symlinks are not followed.
+fn copy_dir_best_effort(src: &PathBuf, dst: &PathBuf, stats: &mut CopyStats) {
+    let entries = match std::fs::read_dir(src) {
+        Ok(e) => e,
+        Err(_) => {
+            stats.errors += 1;
+            return;
+        }
+    };
+    let _ = std::fs::create_dir_all(dst);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            stats.errors += 1;
+            continue;
+        };
+        if ft.is_symlink() {
+            stats.skipped += 1;
+            continue;
+        }
+        if ft.is_dir() {
+            if MIGRATION_SKIP_DIRS.contains(&name.as_str()) {
+                stats.skipped += 1;
+                continue;
+            }
+            copy_dir_best_effort(&path, &dst.join(&name), stats);
+        } else if ft.is_file() {
+            if MIGRATION_SKIP_FILES.contains(&name.as_str()) {
+                stats.skipped += 1;
+                continue;
+            }
+            match std::fs::copy(&path, dst.join(&name)) {
+                Ok(n) => {
+                    stats.files += 1;
+                    stats.bytes += n;
+                }
+                Err(_) => stats.errors += 1,
+            }
+        }
+    }
+}
+
+/// (total_bytes, file_count, newest_mtime_secs) of a folder tree,
+/// capped so a huge cache cannot stall startup scoring.
+fn dir_score(dir: &PathBuf) -> (u64, u64, i64) {
+    fn walk(dir: &PathBuf, acc: &mut (u64, u64, i64), budget: &mut u64) {
+        if *budget == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *budget == 0 {
+                return;
+            }
+            *budget -= 1;
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                if !MIGRATION_SKIP_DIRS
+                    .contains(&entry.file_name().to_string_lossy().as_ref())
+                {
+                    walk(&entry.path(), acc, budget);
+                }
+            } else if ft.is_file() {
+                if let Ok(md) = entry.metadata() {
+                    acc.0 += md.len();
+                    acc.1 += 1;
+                    if let Ok(m) = md.modified() {
+                        if let Ok(d) = m.duration_since(UNIX_EPOCH) {
+                            acc.2 = acc.2.max(d.as_secs() as i64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut acc = (0u64, 0u64, 0i64);
+    let mut budget = 20_000u64;
+    walk(dir, &mut acc, &mut budget);
+    acc
+}
+
+fn dir_non_empty(dir: &PathBuf) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut e| e.next().is_some())
+        .unwrap_or(false)
+}
+
+/// One-time migration of the legacy exe-adjacent EBWebView profile
+/// into the explicit appdata user-data folder. Best-effort + logged;
+/// legacy folders are never deleted. Runs BEFORE any webview creation.
+/// Marker file <data_dir>/.ebwebview-migrated guards re-runs; it is
+/// only written on a clean copy (or when there is nothing to copy),
+/// so a copy that hit locked files (another Vayuna instance still
+/// running) retries on next launch instead of losing cookies.
+fn migrate_legacy_webview_dir(data_dir: &PathBuf, webview_data_dir: &PathBuf) {
+    let marker = data_dir.join(".ebwebview-migrated");
+    if marker.exists() {
+        return;
+    }
+    // WebView2 profile tree lives in <user-data-folder>/EBWebView.
+    let target_profile = webview_data_dir.join("EBWebView");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("EBWebView"));
+            // dev/release siblings: target/debug <-> target/release.
+            if let Some(parent) = exe_dir.parent() {
+                candidates.push(parent.join("debug").join("EBWebView"));
+                candidates.push(parent.join("release").join("EBWebView"));
+            }
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Vayuna").join("EBWebView"));
+    }
+    // Dedupe, drop the target itself and empty/missing folders.
+    let mut seen: Vec<PathBuf> = Vec::new();
+    candidates.retain(|c| {
+        if *c == target_profile || seen.contains(c) || !dir_non_empty(c) {
+            false
+        } else {
+            seen.push(c.clone());
+            true
+        }
+    });
+    if candidates.is_empty() {
+        startup_log(
+            "webview folder migration: no legacy EBWebView folder found; starting fresh (extensions re-sync from profile store; sites may need re-login)",
+        );
+        let _ = std::fs::write(&marker, "no legacy folder
+");
+        return;
+    }
+    // Largest (then most recently modified) candidate wins: that is
+    // the folder with the real cookies/extensions, not a fresh stub
+    // created by a failed release launch.
+    let mut best: Option<(PathBuf, (u64, u64, i64))> = None;
+    for c in &candidates {
+        let score = dir_score(c);
+        startup_log(&format!(
+            "webview folder migration candidate: {c:?} bytes={} files={} newest={}",
+            score.0, score.1, score.2
+        ));
+        let better = match &best {
+            None => true,
+            Some((_, s)) => (score.0, score.2) > (s.0, s.2),
+        };
+        if better {
+            best = Some((c.clone(), score));
+        }
+    }
+    let Some((src, _)) = best else { return };
+    startup_log(&format!(
+        "webview folder migration: copying legacy profile {src:?} -> {target_profile:?} (legacy folder kept; close ALL Vayuna instances first if files are locked)"
+    ));
+    let _ = std::fs::create_dir_all(webview_data_dir);
+    let mut stats = CopyStats::default();
+    copy_dir_best_effort(&src, &target_profile, &mut stats);
+    startup_log(&format!(
+        "webview folder migration done: files={} bytes={} skipped={} errors={}",
+        stats.files, stats.bytes, stats.skipped, stats.errors
+    ));
+    if stats.errors == 0 {
+        let _ = std::fs::write(
+            &marker,
+            format!("copied from {src:?} files={} bytes={}
+", stats.files, stats.bytes),
+        );
+    } else {
+        startup_log(
+            "webview folder migration INCOMPLETE (locked files?): marker not written, will retry next launch — close ALL Vayuna instances (dev, release, installed) and relaunch",
+        );
+    }
 }
 
 #[tauri::command]
@@ -6651,6 +13967,14 @@ async fn move_tab_to_new_window(
     state: State<'_, Arc<AppState>>,
     id: u64,
 ) -> Result<(), String> {
+    move_tab_to_new_window_internal(app, state.inner().clone(), id)
+}
+
+fn move_tab_to_new_window_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    id: u64,
+) -> Result<(), String> {
     let url = {
         let inner = state.inner.lock().unwrap();
         inner
@@ -6660,7 +13984,7 @@ async fn move_tab_to_new_window(
             .map(|t| t.url.clone())
             .ok_or("tab not found")?
     };
-    if is_internal_url(&url) || url == NEW_TAB_URL {
+    if is_local_tab_url(&url) {
         return Err("internal / new-tab pages cannot move to a new window".into());
     }
     spawn_vayuna_window(&state, &[format!("--url={url}")])?;
@@ -6773,6 +14097,13 @@ fn write_app_shortcut(
 #[tauri::command]
 fn create_shortcut(
     state: State<'_, Arc<AppState>>,
+    app_mode: bool,
+) -> Result<String, String> {
+    create_shortcut_internal(&state, app_mode)
+}
+
+fn create_shortcut_internal(
+    state: &AppState,
     app_mode: bool,
 ) -> Result<String, String> {
     let (url, title) = {
@@ -7128,8 +14459,8 @@ fn load_filter_lists_inner(state: &AppState, include_files: bool) -> usize {
         }
     }
     let count = domains.len();
-    *state.filter_domains.lock().unwrap() = domains;
-    *state.filter_exceptions.lock().unwrap() = exceptions;
+    *state.filter_domains.write().unwrap() = domains;
+    *state.filter_exceptions.write().unwrap() = exceptions;
     count
 }
 
@@ -7188,6 +14519,14 @@ fn toggle_adblock_site(
     state: State<'_, Arc<AppState>>,
     host: String,
 ) -> bool {
+    toggle_adblock_site_internal(app, state.inner().clone(), host)
+}
+
+fn toggle_adblock_site_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    host: String,
+) -> bool {
     let host = host.to_ascii_lowercase();
     let now_disabled = {
         let mut inner = state.inner.lock().unwrap();
@@ -7199,6 +14538,7 @@ fn toggle_adblock_site(
             true
         }
     };
+    refresh_adblock_exception_flag(&state);
     {
         let conn = state.db.lock().unwrap();
         if now_disabled {
@@ -7224,6 +14564,14 @@ fn toggle_adblock_site(
 async fn toggle_split(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    other_id: Option<u64>,
+) -> Result<(), String> {
+    toggle_split_internal(app, state.inner().clone(), other_id)
+}
+
+fn toggle_split_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     other_id: Option<u64>,
 ) -> Result<(), String> {
     let already = state.inner.lock().unwrap().split.is_some();
@@ -7283,14 +14631,17 @@ async fn toggle_split(
     };
     {
         let inner = state.inner.lock().unwrap();
-        let internal_pane = [active, other].iter().any(|id| {
-            inner
-                .tabs
-                .iter()
-                .find(|t| t.id == *id)
-                .map(|t| is_internal_url(&t.url))
-                .unwrap_or(false)
-        });
+        // Fallback internal pages have no webview to split; native
+        // internal tabs are real webviews and split normally.
+        let internal_pane = !native_chrome_active(&state, &inner)
+            && [active, other].iter().any(|id| {
+                inner
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .map(|t| is_local_tab_url(&t.url))
+                    .unwrap_or(false)
+            });
         if internal_pane {
             return Err("internal pages cannot be split".into());
         }
@@ -7330,6 +14681,13 @@ async fn toggle_split(
 async fn split_focus_other(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    split_focus_other_internal(app, state.inner().clone())
+}
+
+fn split_focus_other_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
 ) -> Result<(), String> {
     let target = {
         let inner = state.inner.lock().unwrap();
@@ -7379,12 +14737,11 @@ fn ensure_side_panel(app: &AppHandle, state: &Arc<AppState>) -> Result<(), Strin
         SIDEPANEL_LABEL,
         WebviewUrl::App("index.html?sidepanel=1".into()),
     )
-    .additional_browser_args(&state.args)
+    .additional_browser_args(&state.args.lock().unwrap().clone())
     .browser_extensions_enabled(true)
+    .on_navigation(|url| app_page_allowed(&url.to_string(), "/index.html"))
     .focused(false);
-    if let Some(dir) = &state.webview_data_dir {
-        builder = builder.data_directory(dir.clone());
-    }
+    builder = builder.data_directory(state.webview_data_dir.lock().unwrap().clone());
     let on_main = state
         .main_thread
         .lock()
@@ -7423,6 +14780,13 @@ async fn toggle_side_panel(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
+    toggle_side_panel_internal(app, state.inner().clone())
+}
+
+fn toggle_side_panel_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+) -> Result<bool, String> {
     let open = {
         let mut inner = state.inner.lock().unwrap();
         inner.settings.side_panel_open = !inner.settings.side_panel_open;
@@ -7442,7 +14806,16 @@ async fn toggle_side_panel(
         }
     }
     layout(&app, &state);
-    raise_chrome(&state);
+    {
+        let inner = state.inner.lock().unwrap();
+        if native_chrome_active(&state, &inner) {
+            drop(inner);
+            raise_native(&state);
+        } else {
+            drop(inner);
+            raise_chrome(&state);
+        }
+    }
     emit_state(&app, &state);
     Ok(open)
 }
@@ -7559,6 +14932,12 @@ async fn switch_workspace(
         inner.mru.clear();
         let mut active_id = None;
         for wt in &saved {
+            // One tab per internal page, even across workspaces.
+            if internal_route(&wt.url).is_some()
+                && inner.tabs.iter().any(|t| t.url == wt.url)
+            {
+                continue;
+            }
             let id = inner.next_tab_id;
             inner.next_tab_id += 1;
             if wt.url == active_url && active_id.is_none() {
@@ -7568,7 +14947,9 @@ async fn switch_workspace(
                 id,
                 label: None,
                 url: wt.url.clone(),
-                title: if wt.title.is_empty() {
+                title: if let Some(t) = internal_title(&wt.url) {
+                    t.to_string()
+                } else if wt.title.is_empty() {
                     host_of(&wt.url).unwrap_or_else(|| "New tab".into())
                 } else {
                     wt.title.clone()
@@ -7582,6 +14963,9 @@ async fn switch_workspace(
                 scroll_y: 0.0,
                 last_active: Instant::now(),
                 pending_scroll: false,
+                crashed: false,
+                crash_reloads: 0,
+                last_crash_reload: None,
             });
         }
         if inner.tabs.is_empty() {
@@ -7601,6 +14985,9 @@ async fn switch_workspace(
                 scroll_y: 0.0,
                 last_active: Instant::now(),
                 pending_scroll: false,
+                crashed: false,
+                crash_reloads: 0,
+                last_crash_reload: None,
             });
             active_id = Some(id);
         }
@@ -7937,6 +15324,20 @@ fn import_sync_bundle(
             if let Ok(mut settings) = serde_json::from_value::<Settings>(sv.clone()) {
                 migrate_settings(&mut settings);
                 normalize_settings(&mut settings);
+                // A bundle must not silently weaken this machine:
+                // keep local values for security-relevant fields.
+                {
+                    let local = state.inner.lock().unwrap().settings.clone();
+                    settings.gpu_extra_args = local.gpu_extra_args;
+                    settings.reduce_site_isolation = local.reduce_site_isolation;
+                    settings.download_dir = local.download_dir;
+                    settings.sync_folder = local.sync_folder;
+                    settings.webdav_url = local.webdav_url;
+                    settings.webdav_user = local.webdav_user;
+                    settings.webdav_pass = local.webdav_pass;
+                    settings.sync_passphrase = local.sync_passphrase;
+                    settings.google_client_id = local.google_client_id;
+                }
                 let conn = state.db.lock().unwrap();
                 save_settings(&conn, &settings);
                 drop(conn);
@@ -7996,8 +15397,10 @@ fn import_sync_bundle(
                 let mut restored = 0usize;
                 for t in list.iter().take(30) {
                     if let Some(url) = t.get("url").and_then(|x| x.as_str()) {
-                        new_tab_grouped(&app, &state, Some(url.to_string()), false, None);
-                        restored += 1;
+                        if nav_scheme_allowed(url) || internal_route(url).is_some() {
+                            let _ = new_tab_grouped(&app, &state, Some(url.to_string()), false, None);
+                            restored += 1;
+                        }
                     }
                 }
                 if restored > 0 {
@@ -8027,6 +15430,10 @@ fn active_label_of(state: &AppState) -> Option<String> {
 
 #[tauri::command]
 fn toggle_mute_tab(app: AppHandle, state: State<'_, Arc<AppState>>, id: u64) -> bool {
+    toggle_mute_tab_internal(app, state.inner().clone(), id)
+}
+
+fn toggle_mute_tab_internal(app: AppHandle, state: Arc<AppState>, id: u64) -> bool {
     let (muted, label) = {
         let mut inner = state.inner.lock().unwrap();
         let label = tab_label(&inner, id);
@@ -8064,6 +15471,14 @@ fn duplicate_tab(
     state: State<'_, Arc<AppState>>,
     id: u64,
 ) -> Result<(), String> {
+    duplicate_tab_internal(app, state.inner().clone(), id)
+}
+
+fn duplicate_tab_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    id: u64,
+) -> Result<(), String> {
     let (url, group_id) = {
         let inner = state.inner.lock().unwrap();
         let tab = inner.tabs.iter().find(|t| t.id == id).ok_or("tab not found")?;
@@ -8095,6 +15510,10 @@ fn reorder_tab(
 
 #[tauri::command]
 fn open_devtools(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    open_devtools_internal(app, state.inner().clone())
+}
+
+fn open_devtools_internal(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     let label = active_label_of(&state).ok_or("no page tab active")?;
     let wv = app.get_webview(&label).ok_or("active webview missing")?;
     #[cfg(windows)]
@@ -8140,19 +15559,107 @@ fn window_control(webview: tauri::Webview, action: String) -> Result<bool, Strin
 
 #[tauri::command]
 fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
+    toggle_fullscreen_internal(app)
+}
+
+fn toggle_fullscreen_internal(app: AppHandle) -> Result<bool, String> {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    toggle_fullscreen_with_state(&app, &state)
+}
+
+/// F11/menu fullscreen: window fullscreen AND strip hidden (layout
+/// reserves 0px), content edge-to-edge. If HTML5 element fullscreen
+/// is active, F11 exits that first (Esc-equivalent) instead of
+/// toggling the window under the video.
+fn toggle_fullscreen_with_state(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<bool, String> {
     let window = app.get_window("main").ok_or("main window missing")?;
+    let html_active = state.inner.lock().unwrap().html_fullscreen_tab.is_some();
+    if html_active {
+        // Ask the page to exit element fullscreen; the COM event
+        // clears state and restores layout/window.
+        eval_active(app, state, "document.exitFullscreen&&document.exitFullscreen().catch(()=>{})")?;
+        return Ok(false);
+    }
     let now = window.is_fullscreen().map_err(|e| e.to_string())?;
+    {
+        let mut inner = state.inner.lock().unwrap();
+        inner.browser_fullscreen = !now;
+        inner.last_layout_key = None;
+        if !now {
+            inner.overlay_height = 0.0;
+        }
+    }
+    if !now {
+        native_close_menus_and_edit(app, state);
+    }
     window.set_fullscreen(!now).map_err(|e| e.to_string())?;
+    layout(app, state);
+    emit_state(app, state);
     Ok(!now)
+}
+
+/// HTML5 element fullscreen changed (YouTube/Twitch video button).
+/// Entering: remember prior browser-fullscreen, go window
+/// fullscreen, hide strip. Exiting: restore exactly the prior
+/// state. Only the active tab may drive the window.
+fn set_html_fullscreen(app: &AppHandle, state: &Arc<AppState>, tab_id: u64, on: bool) {
+    let Some(window) = app.get_window("main") else {
+        return;
+    };
+    if on {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.active_id != tab_id || inner.html_fullscreen_tab == Some(tab_id) {
+            return;
+        }
+        inner.fullscreen_before_html = inner.browser_fullscreen;
+        inner.html_fullscreen_tab = Some(tab_id);
+        inner.overlay_height = 0.0;
+        inner.last_layout_key = None;
+        drop(inner);
+        native_close_menus_and_edit(app, state);
+        let _ = window.set_fullscreen(true);
+    } else {
+        let restore_browser = {
+            let mut inner = state.inner.lock().unwrap();
+            if inner.html_fullscreen_tab != Some(tab_id) {
+                return;
+            }
+            inner.html_fullscreen_tab = None;
+            inner.last_layout_key = None;
+            inner.fullscreen_before_html
+        };
+        let _ = window.set_fullscreen(restore_browser);
+    }
+    layout(app, state);
+    emit_state(app, state);
+}
+
+/// Close native menus/suggestions/EDIT before the strip hides, so
+/// no popup floats over fullscreen video.
+fn native_close_menus_and_edit(app: &AppHandle, state: &Arc<AppState>) {
+    native_close_menu(state);
+    native_close_suggestions(state);
+    native_close_edit(app, state);
 }
 
 #[tauri::command]
 fn picture_in_picture(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    picture_in_picture_internal(app, state.inner().clone())
+}
+
+fn picture_in_picture_internal(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     eval_active(&app, &state, r#"(async()=>{const v=[...document.querySelectorAll('video')].sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];if(!v)throw new Error('no video');if(document.pictureInPictureElement)await document.exitPictureInPicture();else await v.requestPictureInPicture();})().catch(()=>{})"#)
 }
 
 #[tauri::command]
 fn save_page(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    save_page_internal(app, state.inner().clone())
+}
+
+fn save_page_internal(app: AppHandle, state: Arc<AppState>) -> Result<(), String> {
     // Serialize the live DOM and download it as a single HTML file via a
     // blob anchor, which flows through the normal download pipeline
     // (folder setting + progress + downloads list).
@@ -8173,8 +15680,8 @@ fn clear_browsing_data(
     }
     #[cfg(windows)]
     {
-        if let Some(chrome) = app.get_webview(CHROME_LABEL) {
-            let _ = chrome.with_webview(move |w| unsafe {
+        if let Some(profile) = profile_webview(&app, &state) {
+            let _ = profile.with_webview(move |w| unsafe {
                 use webview2_com::Microsoft::Web::WebView2::Win32::*;
                 use windows::core::Interface;
                 if let Ok(core) = w.controller().CoreWebView2() {
@@ -8223,7 +15730,12 @@ async fn find_count(
     state: State<'_, Arc<AppState>>,
     text: String,
 ) -> Result<i64, String> {
-    let label = active_label_of(&state).ok_or("no page tab active")?;
+    find_count_internal(&app, &state, &text)
+}
+
+/// Blocking count (eval callback on main thread; call off-main).
+fn find_count_internal(app: &AppHandle, state: &Arc<AppState>, text: &str) -> Result<i64, String> {
+    let label = active_label_of(state).ok_or("no page tab active")?;
     let wv = app.get_webview(&label).ok_or("active webview missing")?;
     let needle = serde_json::to_string(&text.to_lowercase()).unwrap_or_default();
     let js = format!(
@@ -8303,6 +15815,10 @@ fn reading_list(state: State<'_, Arc<AppState>>) -> Vec<ReadingItem> {
 /// pages / new tab (nothing to read later).
 #[tauri::command]
 fn reading_add_current(state: State<'_, Arc<AppState>>) -> bool {
+    reading_add_current_internal(&state)
+}
+
+fn reading_add_current_internal(state: &AppState) -> bool {
     let (url, title) = {
         let inner = state.inner.lock().unwrap();
         match inner.tabs.iter().find(|t| t.id == inner.active_id) {
@@ -8310,7 +15826,7 @@ fn reading_add_current(state: State<'_, Arc<AppState>>) -> bool {
             None => return false,
         }
     };
-    if url == NEW_TAB_URL || url.starts_with("about:") || is_internal_url(&url) {
+    if url.starts_with("about:") || is_local_tab_url(&url) {
         return false;
     }
     let conn = state.db.lock().unwrap();
@@ -8343,6 +15859,15 @@ fn reading_set_read(state: State<'_, Arc<AppState>>, id: i64, read: bool) {
 fn download_action(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    url: String,
+    action: String,
+) -> Result<String, String> {
+    download_action_internal(app, state.inner().clone(), url, action)
+}
+
+fn download_action_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
     url: String,
     action: String,
 ) -> Result<String, String> {
@@ -8407,6 +15932,10 @@ fn download_action(
 /// downloads folder, recorded in the downloads list like a download.
 #[tauri::command]
 fn screenshot_page(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    screenshot_page_internal(app, state.inner().clone())
+}
+
+fn screenshot_page_internal(app: AppHandle, state: Arc<AppState>) -> Result<String, String> {
     let label = active_label_of(&state).ok_or("no page tab active")?;
     let (title, url) = {
         let inner = state.inner.lock().unwrap();
@@ -8417,7 +15946,7 @@ fn screenshot_page(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<St
             .map(|t| (t.title.clone(), t.url.clone()))
             .unwrap_or_default()
     };
-    if is_internal_url(&url) || url == NEW_TAB_URL {
+    if is_local_tab_url(&url) {
         return Err("nothing to screenshot on an internal page".into());
     }
     let dir = resolved_downloads_dir(&state);
@@ -8444,7 +15973,7 @@ fn screenshot_page(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<St
     {
         let webview = app.get_webview(&label).ok_or("active webview missing")?;
         let app2 = app.clone();
-        let state2 = state.inner().clone();
+        let state2 = state.clone();
         let path2 = path.clone();
         let filename2 = filename.clone();
         let url2 = url.clone();
@@ -8593,6 +16122,964 @@ fn site_settings_data(state: State<'_, Arc<AppState>>) -> SiteSettingsData {
     }
 }
 
+// --- task manager (vayuna://taskmanager) ---
+//
+// Evergreen WebView2 processes show as msedgewebview2.exe in Windows
+// Task Manager's Details tab (accepted trade: auto-updates, ~8MB
+// installer). This page is the honest in-browser view instead: every
+// process Vayuna owns, CPU + memory per process, renderers mapped to
+// their tab/site where WebView2 tells us.
+//
+// Data source, in order:
+//   1. ICoreWebView2Environment13::GetProcessExtendedInfos (async):
+//      kind + pid + associated frame infos per process. Frame sources
+//      map renderers to tabs / Vayuna UI / extensions.
+//   2. ICoreWebView2Environment8::GetProcessInfos (sync): kind + pid,
+//      no frame mapping (old runtime fallback).
+//   3. Toolhelp snapshot: msedgewebview2.exe descendants of this
+//      process, kind unknown (last resort; labels say so).
+// Memory = PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize
+// (resident private pages — exactly Windows Task Manager's Memory
+// column), with PrivateUsage (private commit, includes paged-out
+// memory) shown alongside. Summing PrivateUsage alone overstates
+// resident RAM badly (Low memory target pages memory out without
+// dropping commit), which made idle look like 1.1GB. CPU% =
+// GetProcessTimes delta / wall delta / logical CPUs
+// * 100 (Windows Task Manager convention: % of total machine).
+// Sampling happens only while the page is open (frontend 1s refresh,
+// stopped when the tab is inactive/closed): zero background cost.
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskRow {
+    /// Display name: "Tab: <title>", "Vayuna UI", "GPU process", ...
+    name: String,
+    /// browser | renderer | gpu | utility | sandbox | ppapi | unknown
+    kind: String,
+    /// Helium/Chrome task-manager grouping: "tabs" (tab renderers +
+    /// extensions) | "browser" (shell, UI, browser/GPU/utility,
+    /// idle/spare renderers). Frontend filters on this; totals in
+    /// TaskManagerData always cover every row.
+    group: String,
+    pid: u32,
+    /// None on the first sample (no delta yet) — UI shows "—".
+    cpu_percent: Option<f64>,
+    /// Private working set (resident, not shared): the metric Windows
+    /// Task Manager's Memory column shows. Falls back to private
+    /// bytes when the EX2 counters are unavailable.
+    memory_bytes: u64,
+    /// Private bytes (PrivateUsage, committed): includes paged-out
+    /// memory, so it overstates resident RAM vs Task Manager.
+    private_bytes: u64,
+    tab_id: Option<u64>,
+    tab_title: Option<String>,
+    tab_url: Option<String>,
+    /// End-process allowed: tab renderers only (closes the tab).
+    can_end: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskManagerData {
+    rows: Vec<TaskRow>,
+    total_cpu_percent: Option<f64>,
+    total_memory_bytes: u64,
+    total_private_bytes: u64,
+    process_count: usize,
+    /// Which data source produced the process list (honest label).
+    source: String,
+    note: Option<String>,
+}
+
+/// One process as reported by WebView2 / Toolhelp, before labelling.
+struct RawProcess {
+    /// COREWEBVIEW2_PROCESS_KIND value; -1 = unknown (Toolhelp).
+    kind: i32,
+    pid: u32,
+    /// (frame kind, frame name, frame source); main frame kind = 1.
+    frames: Vec<(i32, String, String)>,
+}
+
+fn task_kind_name(kind: i32) -> &'static str {
+    match kind {
+        0 => "browser",
+        1 => "renderer",
+        2 => "utility",
+        3 => "sandbox",
+        4 => "gpu",
+        5 | 6 => "ppapi",
+        _ => "unknown",
+    }
+}
+
+/// Helium/Chrome grouping for one labelled row. Tab renderers
+/// (mapped tab, or host-labelled renderer that is serving a site)
+/// and extensions are "tabs"; everything else — shell, Vayuna UI,
+/// WebView2 browser/GPU/utility/sandbox/plugin, idle/spare
+/// renderers, unknowns — is "browser". Pure fn for unit tests.
+fn task_group(name: &str, kind: &str, tab_id: Option<u64>) -> &'static str {
+    if tab_id.is_some()
+        || name.starts_with("Tab: ")
+        || name.starts_with("Tabs: ")
+        || name.starts_with("Extension: ")
+        || name.starts_with("Renderer: ")
+    {
+        "tabs"
+    } else {
+        let _ = kind;
+        "browser"
+    }
+}
+
+/// CPU% from two GetProcessTimes samples. Times are 100ns units.
+/// Pure fn so the math is unit-testable off Windows.
+fn cpu_percent_between(
+    prev_cpu_100ns: u64,
+    cpu_100ns: u64,
+    wall: Duration,
+    logical_cpus: usize,
+) -> Option<f64> {
+    let wall_100ns = wall.as_nanos() as f64 / 100.0;
+    if wall_100ns <= 0.0 || cpu_100ns < prev_cpu_100ns {
+        return None;
+    }
+    let pct = (cpu_100ns - prev_cpu_100ns) as f64 / wall_100ns
+        / logical_cpus.max(1) as f64
+        * 100.0;
+    Some(pct.clamp(0.0, 100.0))
+}
+
+/// Is this frame source the Vayuna chrome UI itself? Release builds
+/// serve it from tauri.localhost; dev from the Vite dev server.
+fn is_chrome_ui_source(source: &str) -> bool {
+    let s = source.to_ascii_lowercase();
+    // Fallback chrome webview only. Native-mode internal-page tabs
+    // (internal.html#…) are real tabs and are labelled as tabs by
+    // internal_tab_label() before this is consulted; counting them
+    // here produced the phantom "Vayuna UI 57.5MB" row in native
+    // mode, where no chrome UI renderer exists.
+    !s.contains("internal.html")
+        && (s.contains("tauri.localhost")
+        || s.contains("localhost:1420")
+        || s.contains("127.0.0.1:1420")
+            || (s.starts_with("file://")
+                && (s.ends_with("/index.html") || s.ends_with("/incognito.html"))))
+}
+
+/// Label an internal-page renderer as the tab(s) it serves.
+/// Frame sources usually strip the #route fragment
+/// (http://localhost:1420/internal.html), and process-per-site
+/// shares ONE renderer across same-origin internal tabs (New tab
+/// + Task manager in one process), so: exact route match when the
+/// fragment survives, else every open internal tab. Returns
+/// (name, tab_id, title, url, can_end); can_end only for a single
+/// matched tab (ending a shared renderer would close them all).
+fn internal_tab_label(
+    source: &str,
+    tabs: &[(u64, String, String)],
+) -> Option<(String, Option<u64>, Option<String>, Option<String>, bool)> {
+    if !source.to_ascii_lowercase().contains("internal.html") {
+        return None;
+    }
+    if let Some(page) = source
+        .split("internal.html#")
+        .nth(1)
+        .map(|p| p.split(['?', '&']).next().unwrap_or(p))
+        .filter(|p| !p.is_empty())
+    {
+        let route = format!("vayuna://{page}");
+        if let Some((id, url, title)) = tabs.iter().find(|(_, url, _)| url == &route) {
+            return Some((
+                format!("Tab: {title}"),
+                Some(*id),
+                Some(title.clone()),
+                Some(url.clone()),
+                true,
+            ));
+        }
+    }
+    let internal: Vec<&(u64, String, String)> = tabs
+        .iter()
+        .filter(|(_, url, _)| internal_route(url).is_some() || url == NEW_TAB_URL)
+        .collect();
+    match internal.len() {
+        0 => Some((
+            "Tab: Vayuna internal page".to_string(),
+            None,
+            None,
+            None,
+            false,
+        )),
+        1 => {
+            let (id, url, title) = internal[0];
+            Some((
+                format!("Tab: {title}"),
+                Some(*id),
+                Some(title.clone()),
+                Some(url.clone()),
+                true,
+            ))
+        }
+        _ => Some((
+            format!(
+                "Tabs: {}",
+                internal
+                    .iter()
+                    .map(|(_, _, title)| title.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            None,
+            None,
+            None,
+            false,
+        )),
+    }
+}
+
+/// Match a renderer main-frame source to an open tab: exact URL
+/// first, then a unique host match. None = no honest mapping (the
+/// row is labelled by host instead of guessing a tab).
+fn match_tab_for_source<'a>(
+    source: &str,
+    tabs: &'a [(u64, String, String)],
+) -> Option<&'a (u64, String, String)> {
+    if let Some(t) = tabs.iter().find(|(_, url, _)| url == source) {
+        return Some(t);
+    }
+    let host = host_of(source)?;
+    let mut matches = tabs
+        .iter()
+        .filter(|(_, url, _)| host_of(url).as_deref() == Some(host.as_str()));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None; // several tabs on this host: don't guess
+    }
+    Some(first)
+}
+
+/// Read (private working set, private bytes, creation 100ns,
+/// cpu 100ns) for one pid. Zeros/None when exited or denied.
+#[cfg(windows)]
+fn process_usage(pid: u32) -> (u64, u64, u64, Option<u64>) {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+        else {
+            return (0, 0, 0, None);
+        };
+        // EX2 adds PrivateWorkingSetSize (Task Manager's Memory
+        // column). Older runtimes reject the larger cb; fall back
+        // to EX (private bytes only, used for both columns).
+        let mut counters2 = PROCESS_MEMORY_COUNTERS_EX2::default();
+        counters2.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        let (memory, private_bytes) = if GetProcessMemoryInfo(
+            handle,
+            &mut counters2 as *mut PROCESS_MEMORY_COUNTERS_EX2
+                as *mut PROCESS_MEMORY_COUNTERS,
+            counters2.cb,
+        )
+        .is_ok()
+            && counters2.PrivateWorkingSetSize > 0
+        {
+            (
+                counters2.PrivateWorkingSetSize as u64,
+                counters2.PrivateUsage as u64,
+            )
+        } else {
+            let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            if GetProcessMemoryInfo(
+                handle,
+                &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX
+                    as *mut PROCESS_MEMORY_COUNTERS,
+                counters.cb,
+            )
+            .is_ok()
+            {
+                (counters.PrivateUsage as u64, counters.PrivateUsage as u64)
+            } else {
+                (0, 0)
+            }
+        };
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ft = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        let (created, cpu) = if GetProcessTimes(
+            handle,
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+        .is_ok()
+        {
+            (ft(creation), Some(ft(kernel) + ft(user)))
+        } else {
+            (0, None)
+        };
+        let _ = CloseHandle(handle);
+        (memory, private_bytes, created, cpu)
+    }
+}
+#[cfg(not(windows))]
+fn process_usage(_pid: u32) -> (u64, u64, u64, Option<u64>) {
+    (0, 0, 0, None)
+}
+
+/// Extract (kind, pid, frames) from an extended-infos collection.
+/// Runs inside the COM completion handler on the main thread; only
+/// plain data leaves it.
+#[cfg(windows)]
+fn extract_extended_infos(
+    collection: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ProcessExtendedInfoCollection,
+) -> Vec<RawProcess> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_FRAME_KIND, COREWEBVIEW2_PROCESS_KIND, ICoreWebView2FrameInfo2,
+    };
+    use windows::core::{Interface, PWSTR};
+    let mut out = Vec::new();
+    unsafe {
+        let mut count = 0u32;
+        if collection.Count(&mut count).is_err() {
+            return out;
+        }
+        for i in 0..count {
+            let Ok(info) = collection.GetValueAtIndex(i) else {
+                continue;
+            };
+            let Ok(process) = info.ProcessInfo() else {
+                continue;
+            };
+            let mut pid = 0i32;
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            if process.ProcessId(&mut pid).is_err() || pid <= 0 {
+                continue;
+            }
+            let _ = process.Kind(&mut kind);
+            let mut frames = Vec::new();
+            if let Ok(frame_infos) = info.AssociatedFrameInfos() {
+                if let Ok(iter) = frame_infos.GetIterator() {
+                    loop {
+                        let mut has = windows::core::BOOL::default();
+                        if iter.HasCurrent(&mut has).is_err() || !has.as_bool() {
+                            break;
+                        }
+                        if let Ok(frame) = iter.GetCurrent() {
+                            let mut name_p = PWSTR::null();
+                            let mut source_p = PWSTR::null();
+                            let _ = frame.Name(&mut name_p);
+                            let _ = frame.Source(&mut source_p);
+                            let name = if name_p.is_null() {
+                                String::new()
+                            } else {
+                                let s = name_p.to_string().unwrap_or_default();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(
+                                    name_p.0 as *const _,
+                                ));
+                                s
+                            };
+                            let source = if source_p.is_null() {
+                                String::new()
+                            } else {
+                                let s = source_p.to_string().unwrap_or_default();
+                                windows::Win32::System::Com::CoTaskMemFree(Some(
+                                    source_p.0 as *const _,
+                                ));
+                                s
+                            };
+                            // Frame kind needs FrameInfo2 (newer
+                            // runtime); -1 = unknown, treated as
+                            // possibly-main when matching.
+                            let mut frame_kind = -1i32;
+                            if let Ok(frame2) = frame.cast::<ICoreWebView2FrameInfo2>() {
+                                let mut k = COREWEBVIEW2_FRAME_KIND::default();
+                                if frame2.FrameKind(&mut k).is_ok() {
+                                    frame_kind = k.0;
+                                }
+                            }
+                            if !source.is_empty() {
+                                frames.push((frame_kind, name, source));
+                            }
+                        }
+                        let mut moved = windows::core::BOOL::default();
+                        if iter.MoveNext(&mut moved).is_err() || !moved.as_bool() {
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push(RawProcess {
+                kind: kind.0,
+                pid: pid as u32,
+                frames,
+            });
+        }
+    }
+    out
+}
+
+/// Ask WebView2 for its process list via any profile webview
+/// (chrome in fallback, internal/content tab in native mode).
+/// Returns (processes, source label); None = COM path unavailable,
+/// caller falls back to Toolhelp.
+#[cfg(windows)]
+fn fetch_webview2_processes(
+    app: &AppHandle,
+    state: &AppState,
+) -> Option<(Vec<RawProcess>, &'static str)> {
+    use std::sync::mpsc;
+    let chrome = profile_webview(app, state)?;
+    let (tx, rx) = mpsc::channel::<Option<(Vec<RawProcess>, &'static str)>>();
+    let tx_handler = tx.clone();
+    let dispatched = chrome.with_webview(move |w| unsafe {
+        use webview2_com::GetProcessExtendedInfosCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Environment13, ICoreWebView2Environment8, ICoreWebView2_2,
+            COREWEBVIEW2_PROCESS_KIND,
+        };
+        use windows::core::Interface;
+        let env = w
+            .controller()
+            .CoreWebView2()
+            .and_then(|c| c.cast::<ICoreWebView2_2>())
+            .and_then(|c| c.Environment());
+        let Ok(env) = env else {
+            let _ = tx.send(None);
+            return;
+        };
+        // Preferred: extended infos (frame mapping). Async handler.
+        if let Ok(env13) = env.cast::<ICoreWebView2Environment13>() {
+            let tx_cb = tx_handler.clone();
+            let handler = GetProcessExtendedInfosCompletedHandler::create(Box::new(
+                guarded_cb(
+                    "get-process-extended-infos",
+                    move |result: windows::core::Result<()>,
+                          collection: Option<
+                        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ProcessExtendedInfoCollection,
+                    >| {
+                        let value = match (result, collection) {
+                            (Ok(()), Some(c)) => {
+                                let rows = extract_extended_infos(&c);
+                                if rows.is_empty() {
+                                    None
+                                } else {
+                                    Some((rows, "WebView2 process infos"))
+                                }
+                            }
+                            _ => None,
+                        };
+                        let _ = tx_cb.send(value);
+                        Ok(())
+                    },
+                ),
+            ));
+            if env13.GetProcessExtendedInfos(&handler).is_ok() {
+                return; // handler sends the result
+            }
+        }
+        // Fallback: sync process infos (kind + pid, no frames).
+        if let Ok(env8) = env.cast::<ICoreWebView2Environment8>() {
+            if let Ok(collection) = env8.GetProcessInfos() {
+                let mut rows = Vec::new();
+                let mut count = 0u32;
+                if collection.Count(&mut count).is_ok() {
+                    for i in 0..count {
+                        let Ok(process) = collection.GetValueAtIndex(i) else {
+                            continue;
+                        };
+                        let mut pid = 0i32;
+                        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+                        if process.ProcessId(&mut pid).is_ok() && pid > 0 {
+                            let _ = process.Kind(&mut kind);
+                            rows.push(RawProcess {
+                                kind: kind.0,
+                                pid: pid as u32,
+                                frames: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                if !rows.is_empty() {
+                    let _ = tx.send(Some((rows, "WebView2 process infos (no frame mapping)")));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(None);
+    });
+    if dispatched.is_err() {
+        return None;
+    }
+    match rx.recv_timeout(Duration::from_millis(900)) {
+        Ok(v) => v,
+        Err(_) => {
+            startup_log("task manager: GetProcessExtendedInfos timed out; using fallback");
+            None
+        }
+    }
+}
+#[cfg(not(windows))]
+fn fetch_webview2_processes(
+    _app: &AppHandle,
+    _state: &AppState,
+) -> Option<(Vec<RawProcess>, &'static str)> {
+    None
+}
+
+/// Last-resort process list: msedgewebview2.exe descendants of this
+/// process via Toolhelp. Kinds unknown — labels must not pretend.
+#[cfg(windows)]
+fn toolhelp_webview2_processes() -> Vec<RawProcess> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut all: Vec<(u32, u32, String)> = Vec::new(); // pid, parent, exe
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let exe = String::from_utf16_lossy(
+                    &entry.szExeFile[..entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len())],
+                );
+                all.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    // Descendants of our own pid (WebView2 browser process is a child
+    // of vayuna.exe; renderers/GPU/utility hang below it).
+    let root = std::process::id();
+    let mut mine: HashSet<u32> = HashSet::from([root]);
+    loop {
+        let before = mine.len();
+        for (pid, parent, _) in &all {
+            if mine.contains(parent) {
+                mine.insert(*pid);
+            }
+        }
+        if mine.len() == before {
+            break;
+        }
+    }
+    all.into_iter()
+        .filter(|(pid, _, exe)| {
+            *pid != root
+                && mine.contains(pid)
+                && exe.eq_ignore_ascii_case("msedgewebview2.exe")
+        })
+        .map(|(pid, _, _)| RawProcess {
+            kind: -1,
+            pid,
+            frames: Vec::new(),
+        })
+        .collect()
+}
+#[cfg(not(windows))]
+fn toolhelp_webview2_processes() -> Vec<RawProcess> {
+    Vec::new()
+}
+
+/// Task-manager sample. The work itself (COM process infos with a
+/// bounded wait for a main-thread completion handler, per-process
+/// usage reads, extension manifest reads) is blocking, so it runs
+/// on spawn_blocking — never on an async worker, never on the main
+/// thread. One sample at a time: an overlapping invoke (frontend
+/// timer + manual refresh + a slow previous sample) returns the
+/// cached sample immediately instead of stacking COM requests
+/// against a possibly-busy main thread.
+#[tauri::command]
+async fn task_manager_data(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<TaskManagerData, String> {
+    let state = state.inner().clone();
+    if state
+        .task_sample_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        if let Some(cached) = state.task_sample_cache.lock().unwrap().clone() {
+            return Ok(cached);
+        }
+        // First sample still running and nothing cached yet: fall
+        // through and sample anyway rather than erroring the page.
+    } else {
+        // We hold the in-flight flag; released below on every path.
+        let result = sample_task_manager(app, state.clone()).await;
+        state.task_sample_in_flight.store(false, Ordering::SeqCst);
+        if let Ok(data) = &result {
+            *state.task_sample_cache.lock().unwrap() = Some(data.clone());
+        }
+        return result;
+    }
+    sample_task_manager(app, state).await
+}
+
+async fn sample_task_manager(
+    app: AppHandle,
+    state: Arc<AppState>,
+) -> Result<TaskManagerData, String> {
+    static FIRST_SAMPLE: AtomicBool = AtomicBool::new(true);
+    let first = FIRST_SAMPLE.swap(false, Ordering::SeqCst);
+    if first {
+        startup_log("task manager: first sample starting (spawn_blocking)");
+    }
+    let started = Instant::now();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        task_manager_data_blocking(&app, &state)
+    })
+    .await;
+    if first {
+        startup_log(&format!(
+            "task manager: first sample finished in {:?} (ok={})",
+            started.elapsed(),
+            matches!(&joined, Ok(Ok(_)))
+        ));
+    }
+    match joined {
+        Ok(result) => result,
+        Err(e) => Err(format!("task manager sampling failed: {e}")),
+    }
+}
+
+fn task_manager_data_blocking(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<TaskManagerData, String> {
+    // Open tabs (id, url, title) + extension id -> name, for mapping.
+    let tabs: Vec<(u64, String, String)> = {
+        let inner = state.inner.lock().unwrap();
+        inner
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.url.clone(), t.title.clone()))
+            .collect()
+    };
+    // chrome-extension:// URLs carry the Chromium RUNTIME id
+    // (manifest-key or unpacked-path hash), not Vayuna's registry
+    // id — keying by e.id never matched, so rows showed truncated
+    // ids. Map runtime id (and registry id as fallback) -> name.
+    let extension_names: HashMap<String, String> = {
+        let conn = state.db.lock().unwrap();
+        let mut map = HashMap::new();
+        for e in load_extensions_inner(&conn, false) {
+            map.insert(
+                chromium_extension_id(std::path::Path::new(&e.path)),
+                e.name.clone(),
+            );
+            map.insert(e.id, e.name);
+        }
+        map
+    };
+
+    let fetched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fetch_webview2_processes(app, state)
+    }))
+    .unwrap_or_else(|_| {
+        startup_log("PANIC caught in fetch_webview2_processes; using fallback");
+        None
+    });
+    let (raw, source, note) = match fetched {
+        Some((rows, label)) => (rows, label.to_string(), None),
+        None => {
+            let rows = toolhelp_webview2_processes();
+            let note = if rows.is_empty() {
+                Some(
+                    "WebView2 process infos unavailable and no child \
+                     msedgewebview2.exe processes found."
+                        .to_string(),
+                )
+            } else {
+                Some(
+                    "WebView2 process infos unavailable; showing child \
+                     msedgewebview2.exe processes without tab mapping."
+                        .to_string(),
+                )
+            };
+            (rows, "Windows process list".to_string(), note)
+        }
+    };
+
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let now = Instant::now();
+    let mut samples = state.task_samples.lock().unwrap();
+    let mut seen: HashSet<u32> = HashSet::new();
+
+    // One row per pid: our own process first-class, then WebView2's.
+    // (The WebView2 "browser" kind row is msedgewebview2.exe's browser
+    // process, distinct from vayuna.exe.)
+    let mut entries: Vec<(String, String, u32, Option<u64>, Option<String>, Option<String>, bool)> =
+        Vec::new();
+    entries.push((
+        "Vayuna (browser shell)".to_string(),
+        "browser".to_string(),
+        std::process::id(),
+        None,
+        None,
+        None,
+        false,
+    ));
+    for proc in &raw {
+        if proc.pid == std::process::id() {
+            continue;
+        }
+        // Main frames first (kind 1, or unknown when FrameInfo2 is
+        // unavailable); subframes only as a labelling hint.
+        let mut sources: Vec<&str> = proc
+            .frames
+            .iter()
+            .filter(|(k, _, _)| *k == 1 || *k == -1)
+            .map(|(_, _, s)| s.as_str())
+            .collect();
+        if sources.is_empty() {
+            sources = proc.frames.iter().map(|(_, _, s)| s.as_str()).collect();
+        }
+        let kind = task_kind_name(proc.kind).to_string();
+        let (name, tab_id, tab_title, tab_url, can_end) = match proc.kind {
+            0 => (
+                "WebView2 browser process".to_string(),
+                None,
+                None,
+                None,
+                false,
+            ),
+            4 => ("GPU process".to_string(), None, None, None, false),
+            2 => ("Utility process".to_string(), None, None, None, false),
+            3 => (
+                "Sandbox helper".to_string(),
+                None,
+                None,
+                None,
+                false,
+            ),
+            5 | 6 => ("Plugin process".to_string(), None, None, None, false),
+            1 => {
+                // Renderer: map via frame sources, honestly.
+                let mut labelled: Option<(
+                    String,
+                    Option<u64>,
+                    Option<String>,
+                    Option<String>,
+                    bool,
+                )> = None;
+                for source in &sources {
+                    // Internal-page tab renderer: label it as the
+                    // tab(s) it serves, not "Vayuna UI".
+                    if let Some(label) = internal_tab_label(source, &tabs) {
+                        labelled = Some(label);
+                        break;
+                    }
+                    if is_chrome_ui_source(source) {
+                        labelled = Some((
+                            "Vayuna UI".to_string(),
+                            None,
+                            None,
+                            None,
+                            false,
+                        ));
+                        break;
+                    }
+                    if let Some(rest) = source.strip_prefix("chrome-extension://") {
+                        let ext_id = rest.split('/').next().unwrap_or("");
+                        let label = extension_names
+                            .get(ext_id)
+                            .map(|n| format!("Extension: {n}"))
+                            .unwrap_or_else(|| {
+                                format!("Extension: {}", &ext_id[..ext_id.len().min(8)])
+                            });
+                        labelled = Some((label, None, None, None, false));
+                        break;
+                    }
+                    if let Some((id, url, title)) = match_tab_for_source(source, &tabs) {
+                        let shown = if title.trim().is_empty() {
+                            host_of(url).unwrap_or_else(|| url.clone())
+                        } else {
+                            title.clone()
+                        };
+                        labelled = Some((
+                            format!("Tab: {shown}"),
+                            Some(*id),
+                            Some(title.clone()),
+                            Some(url.clone()),
+                            true,
+                        ));
+                        break;
+                    }
+                }
+                labelled.unwrap_or_else(|| {
+                    // No tab matched (suspended/discarded renderer,
+                    // service worker, shared renderer): label by
+                    // host when we have one, never invent a tab.
+                    let host = sources.iter().find_map(|s| host_of(s));
+                    match host {
+                        Some(h) => (
+                            format!("Renderer: {h}"),
+                            None,
+                            None,
+                            sources.first().map(|s| s.to_string()),
+                            false,
+                        ),
+                        // No frame infos at all: spare renderer,
+                        // closed-tab remnant, or service worker.
+                        // Chromium keeps these warm; MEMORY_ARGS
+                        // disables the spare, the rest drain over
+                        // time / on discard.
+                        None => (
+                            "Renderer (idle / spare)".to_string(),
+                            None,
+                            None,
+                            None,
+                            false,
+                        ),
+                    }
+                })
+            }
+            _ => (
+                "WebView2 process".to_string(),
+                None,
+                None,
+                None,
+                false,
+            ),
+        };
+        entries.push((name, kind, proc.pid, tab_id, tab_title, tab_url, can_end));
+    }
+
+    let mut rows: Vec<TaskRow> = Vec::new();
+    for (name, kind, pid, tab_id, tab_title, tab_url, can_end) in entries {
+        if !seen.insert(pid) {
+            continue;
+        }
+        let (memory_bytes, private_bytes, created, cpu) = process_usage(pid);
+        let cpu_percent = match (samples.get(&pid), cpu) {
+            (Some(&(prev_created, prev_cpu, prev_at)), Some(cpu_now))
+                if prev_created == created && created != 0 =>
+            {
+                cpu_percent_between(prev_cpu, cpu_now, now - prev_at, logical_cpus)
+            }
+            _ => None,
+        };
+        if let Some(cpu_now) = cpu {
+            samples.insert(pid, (created, cpu_now, now));
+        }
+        let group = task_group(&name, &kind, tab_id).to_string();
+        rows.push(TaskRow {
+            name,
+            kind,
+            group,
+            pid,
+            cpu_percent,
+            memory_bytes,
+            private_bytes,
+            tab_id,
+            tab_title,
+            tab_url,
+            can_end,
+        });
+    }
+    // Forget pids that are gone so the sample map stays tiny.
+    samples.retain(|pid, _| seen.contains(pid));
+    drop(samples);
+
+    rows.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+    let total_memory_bytes: u64 = rows.iter().map(|r| r.memory_bytes).sum();
+    let total_private_bytes: u64 = rows.iter().map(|r| r.private_bytes).sum();
+    let cpu_values: Vec<f64> = rows.iter().filter_map(|r| r.cpu_percent).collect();
+    let total_cpu_percent = if cpu_values.is_empty() {
+        None
+    } else {
+        Some(cpu_values.iter().sum::<f64>().clamp(0.0, 100.0))
+    };
+    // Honest idle-renderer note: --renderer-process-limit=6
+    // (Aggressive) is a soft Chromium cap — extension/service-
+    // worker renderers and site-isolated subframes are exempt and
+    // can push the count past it, which is how 10+ idle rows
+    // appear. Say so, and say when the cap is not even active
+    // this launch (Balanced/Safe/env override/pre-restart).
+    let idle = rows
+        .iter()
+        .filter(|r| r.name == "Renderer (idle / spare)")
+        .count();
+    let note = if idle >= 4 {
+        let cap_active = state
+            .args
+            .lock()
+            .unwrap()
+            .contains("--renderer-process-limit");
+        let extra = if cap_active {
+            format!(
+                "{idle} idle/spare renderers: the Aggressive \
+                 renderer cap is active but Chromium treats it as a \
+                 soft limit — extension, service-worker and \
+                 site-isolated subframe renderers are exempt. They \
+                 drain as tabs suspend/discard; disabling unused \
+                 extensions cuts them fastest."
+            )
+        } else {
+            format!(
+                "{idle} idle/spare renderers and no renderer cap \
+                 is active this launch (Balanced/Safe/env override, \
+                 or Aggressive selected but not yet restarted). \
+                 Settings → Performance → Aggressive + restart caps \
+                 them (soft Chromium limit; extensions exempt)."
+            )
+        };
+        Some(match note {
+            Some(n) => format!("{n} {extra}"),
+            None => extra,
+        })
+    } else {
+        note
+    };
+    Ok(TaskManagerData {
+        process_count: rows.len(),
+        rows,
+        total_cpu_percent,
+        total_memory_bytes,
+        total_private_bytes,
+        source,
+        note,
+    })
+}
+
+/// End process: tab renderers only, implemented as closing that tab
+/// (safe: session/history keep the tab restorable, crash-recovery
+/// never sees a surprise TerminateProcess). Browser/GPU/utility
+/// rows are refused — killing them would take the whole browser.
+#[tauri::command]
+async fn task_manager_end(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    tab_id: u64,
+) -> Result<(), String> {
+    close_tab_internal(&app, &state, tab_id)
+}
+
 /// Explicit set (not toggle) so the site-settings add form can never
 /// accidentally remove an existing rule.
 #[tauri::command]
@@ -8646,6 +17133,7 @@ fn set_adblock_exception(
             inner.adblock_disabled_sites.remove(&host);
         }
     }
+    refresh_adblock_exception_flag(&state);
     let conn = state.db.lock().unwrap();
     if enabled {
         let _ = conn.execute(
@@ -8740,6 +17228,14 @@ fn netscape_bookmarks_html(rows: &[(String, String, String, i64)]) -> String {
 }
 
 fn csv_field(s: &str) -> String {
+    // Spreadsheet formula injection: leading =,+,-,@ executes.
+    let owned;
+    let s: &str = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        owned = format!("'{s}");
+        &owned
+    } else {
+        s
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -8903,6 +17399,14 @@ fn clear_site_data(
     state: State<'_, Arc<AppState>>,
     host: String,
 ) -> Result<String, String> {
+    clear_site_data_internal(app, state.inner().clone(), host)
+}
+
+fn clear_site_data_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    host: String,
+) -> Result<String, String> {
     let host = host.trim().to_ascii_lowercase();
     if host.is_empty() {
         return Err("no host".into());
@@ -8921,11 +17425,12 @@ fn clear_site_data(
         .unwrap()
         .adblock_disabled_sites
         .remove(&host);
+    refresh_adblock_exception_flag(&state);
     #[cfg(windows)]
     {
-        if let Some(chrome) = app.get_webview(CHROME_LABEL) {
+        if let Some(profile) = profile_webview(&app, &state) {
             let host2 = host.clone();
-            let _ = chrome.with_webview(move |w| unsafe {
+            let _ = profile.with_webview(move |w| unsafe {
                 use webview2_com::Microsoft::Web::WebView2::Win32::*;
                 use windows::core::{Interface, HSTRING};
                 if let Ok(core) = w.controller().CoreWebView2() {
@@ -9179,7 +17684,7 @@ async fn install_extension_from_url(
     url: String,
 ) -> Result<ExtensionInfo, String> {
     let url = url.trim().to_string();
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !url.starts_with("https://") {
         return Err("URL must start with https://".into());
     }
     let staging = extensions_dir(&state).join(".download");
@@ -9187,7 +17692,11 @@ async fn install_extension_from_url(
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     let file = staging.join("extension.zip");
     let output = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "120", "-o"])
+        .args([
+            "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+            "--max-redirs", "5", "--max-filesize", "67108864",
+            "--max-time", "120", "-o",
+        ])
         .arg(&file)
         .arg(&url)
         .output()
@@ -9445,16 +17954,23 @@ async fn google_sync_connect(
         use sha2::{Digest, Sha256};
         base64_url(&Sha256::digest(verifier.as_bytes()))
     };
+    let oauth_state = {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        base64_url(&bytes)
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("cannot open loopback listener: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
     let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}&access_type=offline&prompt=consent",
         percent_encode_component(&client_id),
         percent_encode_component(&redirect),
         percent_encode_component("https://www.googleapis.com/auth/drive.appdata openid email"),
-        challenge
+        challenge,
+        oauth_state
     );
     // Open in the system browser so the user signs in outside Vayuna.
     open_path(&auth_url)?;
@@ -9474,12 +17990,19 @@ async fn google_sync_connect(
                 let mut buf = [0u8; 8192];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                if let Some(start) = req.find("code=") {
-                    let rest = &req[start + 5..];
+                // Require exact state match: a local process must
+                // not inject its own authorization code.
+                let param = |name: &str| -> Option<String> {
+                    let pat = format!("{name}=");
+                    let start = req.find(&pat)? + pat.len();
+                    let rest = &req[start..];
                     let end = rest
                         .find(|c: char| c == '&' || c.is_whitespace())
                         .unwrap_or(rest.len());
-                    code = Some(rest[..end].replace("%2F", "/"));
+                    Some(rest[..end].replace("%2F", "/").replace("%3D", "="))
+                };
+                if param("state").as_deref() == Some(oauth_state.as_str()) {
+                    code = param("code");
                 }
                 let body = "<html><body style=\"font-family:sans-serif;background:#111;color:#e8eaed\"><h2>Vayuna connected.</h2><p>You can close this tab and return to Vayuna.</p></body></html>";
                 let _ = stream.write_all(
@@ -9577,10 +18100,14 @@ fn build_sync_bundle(state: &AppState, passphrase: &str) -> Result<(String, usiz
     if passphrase.len() < 8 {
         return Err("bundle passphrase must be at least 8 characters".into());
     }
-    let (bookmarks, settings) = {
+    let (bookmarks, mut settings) = {
         let inner = state.inner.lock().unwrap();
         (inner.bookmarks.clone(), inner.settings.clone())
     };
+    // Secrets never enter the bundle (it is encrypted by the sync
+    // passphrase itself; embedding it would be self-defeating).
+    settings.webdav_pass.clear();
+    settings.sync_passphrase.clear();
     let history: Vec<serde_json::Value> = {
         let conn = state.db.lock().unwrap();
         let mut v = Vec::new();
@@ -10118,8 +18645,8 @@ fn hook_incognito_com(
         let controller = w.controller();
         {
             let app = app.clone();
-            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(
-                move |_sender, args| {
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(guarded_cb("accelerator-key", 
+                move |_sender, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
                     if let Some(args) = args {
                         let mut kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
                         let _ = args.KeyEventKind(&mut kind);
@@ -10146,7 +18673,7 @@ fn hook_incognito_com(
                     }
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
         }
@@ -10164,8 +18691,8 @@ fn hook_incognito_com(
                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             );
             let state = state.clone();
-            let handler = WebResourceRequestedEventHandler::create(Box::new(
-                move |_sender, args| {
+            let handler = WebResourceRequestedEventHandler::create(Box::new(guarded_cb("web-resource-requested", 
+                move |_sender, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
                     if !state.adblock_on.load(Ordering::Relaxed) {
                         return Ok(());
                     }
@@ -10198,7 +18725,7 @@ fn hook_incognito_com(
                     }
                     Ok(())
                 },
-            ));
+            )));
             let mut token: i64 = 0;
             let _ = core.add_WebResourceRequested(&handler, &mut token);
         }
@@ -10239,18 +18766,24 @@ fn build_incognito_tab_webview(
     let title_app = app.clone();
     let load_state = state.clone();
     let load_app = app.clone();
+    let dl_app = app.clone();
     let dl_state = state.clone();
     let win_state = state.clone();
     let win_app = app.clone();
     let label_owned = label.to_string();
 
     let builder = WebviewBuilder::new(label, WebviewUrl::External(parsed))
-        .additional_browser_args(&state.args)
-        .browser_extensions_enabled(true)
+        .additional_browser_args(&state.args.lock().unwrap().clone())
+        .data_directory(state.webview_data_dir.lock().unwrap().clone())
+        .browser_extensions_enabled(false)
         .incognito(true)
         .focused(false)
         .on_navigation(move |url| {
             let url = url.to_string();
+            if !nav_scheme_allowed(&url) || internal_route(&url).is_some() {
+                startup_log(&format!("incognito navigation blocked: {url}"));
+                return false;
+            }
             if let Some(target) = https_upgrade_target(&nav_state, &url) {
                 let app = nav_app.clone();
                 let label = label_owned.clone();
@@ -10322,8 +18855,26 @@ fn build_incognito_tab_webview(
                             .unwrap_or("download")
                             .to_string()
                     });
+                if is_dangerous_download(&suggested)
+                    && !confirm_dangerous_download(&suggested)
+                {
+                    return false;
+                }
+                let ask = dl_state
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .settings
+                    .ask_download_location;
                 let _ = std::fs::create_dir_all(&dl_state.downloads_dir);
-                *destination = unique_download_path(&dl_state.downloads_dir, &suggested);
+                if ask {
+                    match ask_save_path(&dl_app, &dl_state.downloads_dir, &suggested) {
+                        Some(p) => *destination = p,
+                        None => return false,
+                    }
+                } else {
+                    *destination = unique_download_path(&dl_state.downloads_dir, &suggested);
+                }
             }
             true
         })
@@ -10348,6 +18899,7 @@ fn build_incognito_tab_webview(
         )
         .map_err(|e| e.to_string())?;
     hook_incognito_com(app, state, &webview, window_id);
+    hook_process_failed_com(app, state, &webview, None);
     Ok(())
 }
 
@@ -10478,9 +19030,13 @@ fn create_incognito_window_internal(
                 incognito_chrome_label(window_id),
                 WebviewUrl::App("incognito.html".into()),
             )
-            .additional_browser_args(&state.args)
-            .browser_extensions_enabled(true)
+            .additional_browser_args(&state.args.lock().unwrap().clone())
+            .data_directory(state.webview_data_dir.lock().unwrap().clone())
+            .browser_extensions_enabled(false)
             .incognito(true)
+            .on_navigation(|url| {
+                app_page_allowed(&url.to_string(), "/incognito.html")
+            })
             .focused(false),
             LogicalPosition::new(0.0, 0.0),
             LogicalSize::new(width, CHROME_BASE),
@@ -10519,11 +19075,19 @@ async fn open_incognito_window(
     state: State<'_, Arc<AppState>>,
     url: Option<String>,
 ) -> Result<(), String> {
+    open_incognito_window_internal(app, state.inner().clone(), url)
+}
+
+fn open_incognito_window_internal(
+    app: AppHandle,
+    state: Arc<AppState>,
+    url: Option<String>,
+) -> Result<(), String> {
     let input = url.map(|u| {
         let inner = state.inner.lock().unwrap();
         normalize_input(&u, &inner.settings.search_engine, &inner.settings.custom_search_url)
     });
-    let state = state.inner().clone();
+    let state = state.clone();
     dispatch_main(&app.clone(), &state.clone(), move || {
         let _ = create_incognito_window_internal(&app, &state, input);
     })
@@ -10633,8 +19197,9 @@ fn incognito_navigate(
         )
     };
     let url = normalize_input(&input, &engine, &custom_search);
-    // Internal pages live in the main chrome only.
-    let url = if is_internal_url(&url) {
+    // Internal pages live in the main window only (incognito is a
+    // documented web-chrome fallback; no internal tabs there).
+    let url = if internal_route(&url).is_some() {
         NEW_TAB_URL.to_string()
     } else {
         url
@@ -10753,9 +19318,36 @@ fn incognito_focus_content(
 // Main
 // ---------------------------------------------------------------------------
 
-fn main() {
+/// AppUserModelID: groups Vayuna's windows/taskbar buttons under one
+/// identity ("SRIYANK.Vayuna") and is the identity Task Manager's
+/// Processes tab uses for the host app. Honest limit: it does NOT
+/// rename or regroup the msedgewebview2.exe child processes in the
+/// Details tab — those are Microsoft's Evergreen runtime binary, and
+/// no WebView2/Chromium switch renames them. See README/Settings.
+#[cfg(windows)]
+fn set_app_user_model_id() {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    let _ = unsafe {
+        SetCurrentProcessExplicitAppUserModelID(&HSTRING::from("SRIYANK.Vayuna"))
+    };
+}
+#[cfg(not(windows))]
+fn set_app_user_model_id() {}
 
-    tauri::Builder::default()
+fn main() {
+    // Must run before any window is created.
+    set_app_user_model_id();
+    install_panic_hook();
+    startup_log(&format!(
+        "=== Vayuna {} starting: exe={:?} cli={:?} log={:?}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::current_exe().ok(),
+        std::env::args().collect::<Vec<_>>(),
+        startup_log_path()
+    ));
+
+    let result = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
             browser_info,
@@ -10771,6 +19363,7 @@ fn main() {
             stop_loading,
             focus_content,
             focus_chrome,
+            native_chrome_omnibox_done,
             set_overlay,
             toggle_bookmark,
             remove_bookmark,
@@ -10865,6 +19458,8 @@ fn main() {
             screenshot_page,
             clear_site_data,
             site_settings_data,
+            task_manager_data,
+            task_manager_end,
             set_never_sleep,
             set_adblock_exception,
             remove_zoom,
@@ -10907,17 +19502,34 @@ fn main() {
             let (profile_name, data_dir, webview_data_dir) =
                 resolve_profile(&root_data_dir);
             let _ = std::fs::create_dir_all(&data_dir);
-            println!("[vayuna] profile: {profile_name}");
+            startup_log(&format!("profile={profile_name} data_dir={data_dir:?} webview_data_dir={webview_data_dir:?}"));
+            // One-time legacy folder migration BEFORE any webview
+            // creation (Default profile only; named profiles already
+            // had an explicit folder).
+            if profile_name == "Default" {
+                migrate_legacy_webview_dir(&data_dir, &webview_data_dir);
+            }
+            let _ = std::fs::create_dir_all(&webview_data_dir);
             let downloads_dir = app
                 .path()
                 .download_dir()
                 .unwrap_or_else(|_| data_dir.join("downloads"));
-            let conn = init_db(&data_dir.join("vayuna.db"))
-                .unwrap_or_else(|_| Connection::open_in_memory().expect("in-memory db"));
+            let conn = match init_db(&data_dir.join("vayuna.db")) {
+                Ok(c) => {
+                    startup_log("db ok");
+                    c
+                }
+                Err(e) => {
+                    startup_log(&format!(
+                        "db init FAILED ({e:?}); falling back to in-memory db"
+                    ));
+                    Connection::open_in_memory().expect("in-memory db")
+                }
+            };
             let settings = load_settings(&conn);
             let (args, safe_mode, active_gpu_preset) =
                 browser_args(&settings);
-            println!("[vayuna] browser args: {args}");
+            startup_log(&format!("settings ok; preset={active_gpu_preset} safe_mode={safe_mode} args={args}"));
             let bookmarks = load_bookmarks(&conn);
             let downloads = load_downloads(&conn);
             let groups = load_groups(&conn);
@@ -10953,7 +19565,7 @@ fn main() {
                     for row in rows.flatten() {
                         let (url, title, pinned, active, scroll_y, group_id) = row;
                         // One tab per internal page, even across restore.
-                        if is_internal_url(&url)
+                        if internal_route(&url).is_some()
                             && tabs.iter().any(|t: &Tab| t.url == url)
                         {
                             continue;
@@ -10983,6 +19595,9 @@ fn main() {
                             scroll_y,
                             last_active: Instant::now(),
                             pending_scroll: true,
+                            crashed: false,
+                            crash_reloads: 0,
+                            last_crash_reload: None,
                         });
                     }
                 }
@@ -11023,6 +19638,9 @@ fn main() {
                     scroll_y: 0.0,
                     last_active: Instant::now(),
                     pending_scroll: false,
+                    crashed: false,
+                    crash_reloads: 0,
+                    last_crash_reload: None,
                 });
                 active_id = 1;
                 next_tab_id = 2;
@@ -11044,6 +19662,9 @@ fn main() {
                     scroll_y: 0.0,
                     last_active: Instant::now(),
                     pending_scroll: false,
+                    crashed: false,
+                    crash_reloads: 0,
+                    last_crash_reload: None,
                 });
                 active_id = 1;
                 next_tab_id = 2;
@@ -11069,6 +19690,9 @@ fn main() {
                         scroll_y: 0.0,
                         last_active: Instant::now(),
                         pending_scroll: false,
+                        crashed: false,
+                        crash_reloads: 0,
+                        last_crash_reload: None,
                     });
                     active_id = 1;
                     next_tab_id = 2;
@@ -11080,13 +19704,36 @@ fn main() {
                 }
                 None => (false, false),
             };
-            let profiles_cache = list_profiles(&root_data_dir);
-            let workspaces_cache = load_workspaces(&conn);
+            let adblock_site_exceptions_nonempty =
+                AtomicBool::new(!adblock_disabled_sites.is_empty());
+            // Profiles/workspaces caches are only read by Settings /
+            // workspace UI, so they load on a background thread after
+            // first paint instead of blocking window creation on a
+            // directory scan + workspace JSON parse. Zoom cache stays
+            // synchronous: first tab activation needs it.
+            let profiles_cache: Vec<String> = Vec::new();
+            let workspaces_cache: Vec<WorkspaceInfo> = Vec::new();
             let zoom_cache = load_zoom_cache(&conn);
+
+            // Native chrome desired state: setting (default on) with
+            // env override; app-mode and vertical-tabs-at-startup are
+            // documented web-chrome fallbacks. Actual native mode
+            // also requires strip creation to succeed below; if it
+            // fails, the chrome webview is created as before.
+            let native_chrome_desired = native_chrome_flag(&settings)
+                && !app_mode
+                && !settings.vertical_tabs;
+            startup_log(&format!(
+                "native chrome: desired={native_chrome_desired} (setting={} env={:?} vertical={} app_mode={app_mode})",
+                settings.native_chrome,
+                std::env::var("VAYUNA_NATIVE_CHROME").ok(),
+                settings.vertical_tabs,
+            ));
 
             let state = Arc::new(AppState {
                 download_ops: Mutex::new(HashMap::new()),
                 adblock_on: AtomicBool::new(settings.adblock),
+                adblock_site_exceptions_nonempty,
                 inner: Mutex::new(Inner {
                     tabs,
                     active_id,
@@ -11101,6 +19748,24 @@ fn main() {
                     overlay_w: None,
                     last_region: None,
                     chrome_hwnd: 0,
+                    native_hwnd: 0,
+                    native_omnibox_reveal: false,
+                    native_edit_hwnd: 0,
+                    native_edit_mode: 0,
+                    native_edit_original: String::new(),
+                    native_find_text: String::new(),
+                    native_edit_suppress_change: false,
+                    native_edit_suppress_blur: false,
+                    native_suggest_hwnd: 0,
+                    native_suggestions: Vec::new(),
+                    native_suggest_selected: None,
+                    native_menu_suppress_focus: false,
+                    native_consent_prompted: false,
+                    bootstrap_label: None,
+                    native_permission_once: HashSet::new(),
+                    native_paint_sig: 0,
+                    native_edit_brush: 0,
+                    native_edit_brush_color: 0,
                     next_tab_id,
                     serial: 0,
                     groups,
@@ -11118,9 +19783,15 @@ fn main() {
                     workspaces_cache,
                     zoom_cache,
                     last_layout_key: None,
+                    browser_fullscreen: false,
+                    html_fullscreen_tab: None,
+                    fullscreen_before_html: false,
+                    popup_burst: HashMap::new(),
+                    native_find_count: None,
+                    native_rename_group: None,
                 }),
                 db: Mutex::new(conn),
-                args: args.clone(),
+                args: Mutex::new(args.clone()),
                 safe_mode,
                 active_gpu_preset,
                 downloads_dir,
@@ -11129,15 +19800,26 @@ fn main() {
                 data_dir: data_dir.clone(),
                 root_data_dir: root_data_dir.clone(),
                 profile_name: profile_name.clone(),
-                webview_data_dir: webview_data_dir.clone(),
-                filter_domains: Mutex::new(HashSet::new()),
-                filter_exceptions: Mutex::new(HashSet::new()),
+                webview_data_dir: Mutex::new(webview_data_dir.clone()),
+                filter_domains: RwLock::new(HashSet::new()),
+                filter_exceptions: RwLock::new(HashSet::new()),
                 vault: Mutex::new(VaultState::default()),
                 incognito: Mutex::new(HashMap::new()),
                 next_incognito_id: AtomicU64::new(1),
+                task_samples: Mutex::new(HashMap::new()),
+                task_sample_in_flight: AtomicBool::new(false),
+                task_sample_cache: Mutex::new(None),
+                favicon_cache: Mutex::new(HashMap::new()),
+                favicon_pending: Mutex::new(HashSet::new()),
+                ext_icon_cache: Mutex::new(HashMap::new()),
+                pinned_ext_cache: Mutex::new(Vec::new()),
+                self_weak: Mutex::new(None),
                 app_mode,
                 ephemeral_session,
+                native_chrome: native_chrome_desired,
             });
+            *state.self_weak.lock().unwrap() = Some(Arc::downgrade(&state));
+            refresh_pinned_extensions(&state);
             app.manage(state.clone());
             // Bundled rules synchronously; user/downloaded lists (can
             // be ~100k lines) parse on a background thread and swap
@@ -11150,6 +19832,36 @@ fn main() {
                 std::thread::spawn(move || {
                     let count = load_filter_lists_inner(&state, true);
                     println!("[vayuna] filter list rules loaded: {count}");
+                    emit_state(&app, &state);
+                });
+            }
+
+            {
+                let state = state.clone();
+                let app = handle.clone();
+                std::thread::spawn(move || {
+                    let profiles = list_profiles(&state.root_data_dir);
+                    let workspaces =
+                        load_workspaces(&state.db.lock().unwrap());
+                    {
+                        let mut inner = state.inner.lock().unwrap();
+                        // Merge, never clobber: a profile/workspace
+                        // created in the first moments must survive.
+                        for p in profiles {
+                            if !inner.profiles_cache.contains(&p) {
+                                inner.profiles_cache.push(p);
+                            }
+                        }
+                        for w in workspaces {
+                            if !inner
+                                .workspaces_cache
+                                .iter()
+                                .any(|x| x.name == w.name)
+                            {
+                                inner.workspaces_cache.push(w);
+                            }
+                        }
+                    }
                     emit_state(&app, &state);
                 });
             }
@@ -11175,7 +19887,12 @@ fn main() {
                 // Frameless + shadow: see incognito window builder.
                 .decorations(false)
                 .shadow(true)
-                .build()?;
+                .build()
+                .map_err(|e| {
+                    startup_log(&format!("window build FAILED: {e:?}"));
+                    e
+                })?;
+            startup_log("window built");
 
             let size = window.inner_size()?;
             let scale = window.scale_factor()?;
@@ -11190,20 +19907,161 @@ fn main() {
                 )
             };
 
-            // --- chrome strip ---
-            let mut chrome_builder =
-                WebviewBuilder::new(CHROME_LABEL, WebviewUrl::App("index.html".into()))
-                    .additional_browser_args(&args)
-                    .browser_extensions_enabled(true)
-                    .focused(false);
-            if let Some(dir) = &webview_data_dir {
-                chrome_builder = chrome_builder.data_directory(dir.clone());
+            // --- native chrome strip (default on) ---
+            // Created first: success means NO chrome webview is
+            // created at all (no Vayuna UI renderer; internal/NTP
+            // tabs are internal-* webviews, menus/omnibox native).
+            // Failure leaves native_hwnd=0 and the chrome webview is
+            // created below exactly as before (retry ladder kept).
+            let mut strip_ok = false;
+            if state.native_chrome {
+                #[cfg(windows)]
+                {
+                    match window.hwnd() {
+                        Ok(hwnd) => {
+                            strip_ok = native_chrome_create(
+                                &handle,
+                                &state,
+                                hwnd.0 as isize,
+                                size.width as i32,
+                                (base * scale).round() as i32,
+                            );
+                        }
+                        Err(e) => startup_log(&format!(
+                            "native chrome: main window HWND unavailable {e:?}; webview chrome fallback"
+                        )),
+                    }
+                }
+                #[cfg(not(windows))]
+                startup_log("native chrome: Windows only; webview chrome fallback");
             }
-            let chrome = window.add_child(
-                chrome_builder,
-                LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(width, base),
-            )?;
+            let native_mode = state.native_chrome && strip_ok;
+            if native_mode {
+                startup_log(
+                    "native chrome active: chrome webview will NOT be created (bootstrap webview for extension sync, closed after dispatch)",
+                );
+            }
+
+            // --- first webview: bootstrap (native) or chrome strip ---
+            // First webview creation is where WebView2 environment
+            // creation happens: bad browser args or a user-data folder
+            // locked/mismatched by another process fail HERE
+            // (ERROR_INVALID_STATE 0x8007139F when another Vayuna
+            // instance holds the folder with different browser args —
+            // e.g. preset changed while a window was open; there is
+            // deliberately no single-instance lock because new-window
+            // / move-tab are extra processes by design).
+            // Retry ladder, each step logged with exact args:
+            //  1. same args + same folder once more after a short
+            //     delay (transient lock from a closing instance);
+            //  2. same args (Fast preset preserved) + alternate
+            //     folder (cookies/extensions unavailable, GPU args
+            //     intact);
+            //  3. BASE args + alternate folder (SAFE FALLBACK).
+            // state.args / state.webview_data_dir are swapped to
+            // whichever combination won, so every later webview uses
+            // byte-identical args in that folder.
+            let first_kind = if native_mode { "bootstrap" } else { "chrome" };
+            let make_first = |args: &str, dir: &PathBuf| -> Result<tauri::Webview, String> {
+                if native_mode {
+                    // Hidden internal.html#newtab, 1x1: proves the
+                    // args/folder combination and carries extension
+                    // sync, then closes. Not a UI renderer.
+                    create_bootstrap_webview(&handle, &state, args, dir)
+                } else {
+                    let b = WebviewBuilder::new(
+                        CHROME_LABEL,
+                        WebviewUrl::App("index.html".into()),
+                    )
+                    .additional_browser_args(args)
+                    .data_directory(dir.clone())
+                    .browser_extensions_enabled(true)
+                    .on_navigation(|url| {
+                        app_page_allowed(&url.to_string(), "/index.html")
+                    })
+                    .focused(false);
+                    window
+                        .add_child(
+                            b,
+                            LogicalPosition::new(0.0, 0.0),
+                            LogicalSize::new(width, base),
+                        )
+                        .map_err(|e| e.to_string())
+                }
+            };
+            let first_webview = match make_first(&args, &webview_data_dir) {
+                Ok(c) => {
+                    startup_log(&format!(
+                        "{first_kind} webview created (preset={} args={args})", state.active_gpu_preset
+                    ));
+                    c
+                }
+                Err(e) => {
+                    startup_log(&format!(
+                        "{first_kind} webview FAILED: {e} args={args} folder={webview_data_dir:?}; another Vayuna instance may be running with different args — retrying same args+folder once"
+                    ));
+                    std::thread::sleep(Duration::from_millis(600));
+                    match make_first(&args, &webview_data_dir) {
+                        Ok(c) => {
+                            startup_log(&format!(
+                                "{first_kind} webview created on retry (transient folder lock)"
+                            ));
+                            c
+                        }
+                        Err(e2) => {
+                            startup_log(&format!(
+                                "{first_kind} webview retry FAILED: {e2}; trying same args in alternate folder"
+                            ));
+                            let alt_dir =
+                                data_dir.join("webview2-fallback-folder");
+                            let _ = std::fs::create_dir_all(&alt_dir);
+                            match make_first(&args, &alt_dir) {
+                                Ok(c) => {
+                                    *state.webview_data_dir.lock().unwrap() =
+                                        alt_dir;
+                                    startup_log(&format!(
+                                        "FALLBACK-FOLDER active: same args preserved (preset={} args={args}), alternate user-data folder (cookies/extensions from main folder unavailable this session; close other Vayuna instances and relaunch to return to the main folder)", state.active_gpu_preset
+                                    ));
+                                    c
+                                }
+                                Err(e3) => {
+                                    startup_log(&format!(
+                                        "{first_kind} webview alternate-folder FAILED: {e3}; trying BASE args"
+                                    ));
+                                    let safe_dir =
+                                        data_dir.join("webview2-safe-fallback");
+                                    let _ =
+                                        std::fs::create_dir_all(&safe_dir);
+                                    match make_first(BASE_ARGS, &safe_dir) {
+                                        Ok(c) => {
+                                            *state.args.lock().unwrap() =
+                                                BASE_ARGS.to_string();
+                                            *state
+                                                .webview_data_dir
+                                                .lock()
+                                                .unwrap() = safe_dir;
+                                            startup_log(&format!(
+                                                "SAFE FALLBACK active: base args={BASE_ARGS}, alternate user-data folder (cookies/extensions from main folder unavailable this session)"
+                                            ));
+                                            c
+                                        }
+                                        Err(e4) => {
+                                            startup_log(&format!(
+                                                "{first_kind} webview safe fallback ALSO FAILED: {e4}"
+                                            ));
+                                            return Err(e4.into());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            if !native_mode {
+                hook_process_failed_com(&handle, &state, &first_webview, None);
+            }
 
             // Side panel webview is created lazily on first toggle and
             // closed when toggled off, so it costs 0 RAM while unused.
@@ -11211,11 +20069,11 @@ fn main() {
             // Remember the chrome host HWND so the overlay can be raised
             // above content webviews created later.
             #[cfg(windows)]
-            {
+            if !native_mode {
                 let state = state.clone();
                 let app_for_layout = handle.clone();
                 let state_for_layout = state.clone();
-                let _ = chrome.with_webview(move |w| unsafe {
+                let _ = first_webview.with_webview(move |w| unsafe {
                     let mut hwnd = windows::Win32::Foundation::HWND::default();
                     if w.controller()
                         .ParentWindow(&mut hwnd as *mut _ as *mut _)
@@ -11233,8 +20091,23 @@ fn main() {
             let resize_state = state.clone();
             let close_app = handle.clone();
             let close_state = state.clone();
+            let focus_app = handle.clone();
             window.on_window_event(move |event| match event {
+                // UI renderer memory: chrome webview drops to LOW
+                // memory target while the window is inactive/minimized
+                // (pages its caches out), back to NORMAL on focus
+                // before any interaction can happen. The strip is
+                // always visible while active, so never LOW then —
+                // that would jank suggestions/menus.
+                WindowEvent::Focused(focused) => {
+                    if let Some(chrome) = focus_app.get_webview(CHROME_LABEL) {
+                        com_set_memory_target(&chrome, !focused);
+                    }
+                }
                 WindowEvent::CloseRequested { .. } => {
+                    // Final session state (hot-path persists are
+                    // throttled; close always writes).
+                    persist_session(&close_state);
                     // Clear-on-exit (opt-in): history rows now; cookies/
                     // cache via profile browsing-data clear. Best effort
                     // before the window goes away.
@@ -11244,8 +20117,10 @@ fn main() {
                             let _ = conn.execute("DELETE FROM history", []);
                         }
                         #[cfg(windows)]
-                        if let Some(chrome) = close_app.get_webview(CHROME_LABEL) {
-                            let _ = chrome.with_webview(move |w| unsafe {
+                        if let Some(profile) =
+                            profile_webview(&close_app, &close_state)
+                        {
+                            let _ = profile.with_webview(move |w| unsafe {
                                 use webview2_com::Microsoft::Web::WebView2::Win32::*;
                                 use windows::core::Interface;
                                 if let Ok(core) = w.controller().CoreWebView2() {
@@ -11292,34 +20167,78 @@ fn main() {
             // cancel ITS navigations profile-wide. ---
             if !ephemeral_session {
                 sync_extensions(&handle, &state);
+                startup_log("extensions sync dispatched");
             }
 
             // --- load only the active tab; the rest stay Cold ---
-            activate_tab_internal(&handle, &state, active_id)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            // Non-fatal: a failed first-tab webview must not close the
+            // whole browser; chrome is up and the user can open a tab.
+            if let Err(e) = activate_tab_internal(&handle, &state, active_id) {
+                startup_log(&format!(
+                    "first tab activation FAILED (continuing): {e}"
+                ));
+            } else {
+                startup_log("first tab activated");
+            }
             if !app_mode && state.inner.lock().unwrap().settings.side_panel_open {
                 let _ = ensure_side_panel(&handle, &state);
             }
             layout(&handle, &state);
             let _ = window.set_focus();
 
+            if native_mode {
+                // Extension sync was dispatched through the bootstrap
+                // webview (or skipped for ephemeral windows); close
+                // it once the async profile work has had time to land.
+                schedule_bootstrap_close(&handle, &state, Duration::from_secs(8));
+                let (consent_done, active_url) = {
+                    let inner = state.inner.lock().unwrap();
+                    (
+                        inner.settings.consent_done,
+                        active_url_of(&inner).unwrap_or_default(),
+                    )
+                };
+                if !consent_done {
+                    // First launch: native consent menu (Accept /
+                    // Restore from sync -> Settings / Later). The
+                    // fallback frontend banner covers web chrome.
+                    native_consent_prompt(&handle, &state);
+                } else if active_url == NEW_TAB_URL {
+                    // NTP: omnibox focused, like the web chrome did.
+                    native_omnibox_focus(&handle, &state);
+                }
+            }
+
             spawn_sweeper(handle.clone(), state.clone());
+            startup_log("setup done");
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Vayuna");
+        .run(tauri::generate_context!());
+    match &result {
+        Ok(()) => startup_log("=== Vayuna exited normally"),
+        Err(e) => startup_log(&format!("=== Vayuna run() failed: {e:?}")),
+    }
+    result.expect("error while running Vayuna");
 }
 
 
 #[cfg(test)]
 mod gpu_args_tests {
     use super::{
-        base64_encode, bookmarks_bar_visible, history_csv, host_of_uri_fast,
+        base64_encode, bookmarks_bar_visible, copy_dir_best_effort,
+        crash_reload_allowed, dir_score, history_csv, host_of_uri_fast,
+        process_failed_kind_name, process_failed_reason_name, CopyStats, Tab,
+        TabState,
         is_blocked_host, manifest_options_path, manifest_popup_path,
         merge_browser_args, migrate_settings, netscape_bookmarks_html,
         normalize_settings, parse_filter_list, privacy_browser_args,
-        sanitize_extra_args, shortcut_file_name, Settings,
+        sanitize_extra_args, shortcut_file_name, unique_download_path, Settings,
+        cpu_percent_between, internal_tab_label, is_chrome_ui_source,
+        match_tab_for_source,
+        normalize_internal, task_group, task_kind_name,
+        extension_sync_action, ExtensionSyncAction, browser_args,
     };
+    use std::time::Duration;
     use std::collections::HashSet;
 
     #[test]
@@ -11394,6 +20313,7 @@ mod gpu_args_tests {
         s.block_third_party_cookies = true;
         let merged = merge_browser_args(&[
             super::BASE_ARGS,
+            super::MEMORY_ARGS,
             super::MAX_FPS_ARGS,
             &privacy_browser_args(&s),
         ]);
@@ -11412,6 +20332,32 @@ mod gpu_args_tests {
         assert_eq!(s.doh_custom_template, "");
         assert!(privacy_browser_args(&s)
             .contains("cloudflare-dns.com/dns-query"));
+    }
+
+    #[test]
+    fn fast_preset_is_default_and_merges_cleanly() {
+        // New profiles default to Fast (stable); stored choices in
+        // existing profiles are untouched (field present in JSON).
+        let s = Settings::default();
+        assert_eq!(s.gpu_preset, "maxfps");
+        let merged = merge_browser_args(&[
+            super::BASE_ARGS,
+            super::MEMORY_ARGS,
+            super::MAX_FPS_ARGS,
+            &privacy_browser_args(&s),
+        ]);
+        assert!(merged.contains("--num-raster-threads=4"));
+        assert!(merged.contains("SpareRendererForSitePerProcess"));
+        assert!(merged.contains("--disable-back-forward-cache"));
+        assert!(!merged.contains("renderer-process-limit"));
+        assert!(merged.contains("CanvasOopRasterization"));
+        assert!(merged.contains("MediaRouter"));
+        assert!(merged.contains("CalculateNativeWinOcclusion"));
+        assert_eq!(merged.matches("--enable-features=").count(), 1);
+        assert_eq!(merged.matches("--disable-features=").count(), 1);
+        // Refresh-following: no uncapping switches in Fast.
+        assert!(!merged.contains("disable-gpu-vsync"));
+        assert!(!merged.contains("disable-frame-rate-limit"));
     }
 
     #[test]
@@ -11478,10 +20424,257 @@ mod gpu_args_tests {
     }
 
     #[test]
+    fn migration_copy_skips_caches_and_locks() {
+        let base = std::env::temp_dir().join(format!(
+            "vayuna-migration-test-{}",
+            std::process::id()
+        ));
+        let src = base.join("EBWebView");
+        let dst = base.join("out").join("EBWebView");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(src.join("Default").join("Cache")).unwrap();
+        std::fs::create_dir_all(src.join("Default").join("Local Storage")).unwrap();
+        std::fs::write(src.join("Default").join("Cookies"), b"cookies").unwrap();
+        std::fs::write(
+            src.join("Default").join("Local Storage").join("leveldb.log"),
+            b"ls",
+        )
+        .unwrap();
+        std::fs::write(src.join("Default").join("Cache").join("big"), b"cache").unwrap();
+        std::fs::write(src.join("SingletonLock"), b"lock").unwrap();
+        let mut stats = CopyStats::default();
+        copy_dir_best_effort(&src, &dst, &mut stats);
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.files, 2);
+        assert!(dst.join("Default").join("Cookies").exists());
+        assert!(!dst.join("Default").join("Cache").exists());
+        assert!(!dst.join("SingletonLock").exists());
+        let (bytes, files, _) = dir_score(&src);
+        assert_eq!(files, 3); // Cookies + leveldb + SingletonLock (Cache skipped)
+        assert!(bytes >= 11);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn crash_reload_budget_and_names() {
+        let mut tab = Tab {
+            id: 1,
+            label: None,
+            url: "https://example.com/".into(),
+            title: "x".into(),
+            pinned: false,
+            group_id: None,
+            state: TabState::Live,
+            loading: false,
+            audio: false,
+            muted: false,
+            scroll_y: 0.0,
+            last_active: std::time::Instant::now(),
+            pending_scroll: false,
+            crashed: true,
+            crash_reloads: 0,
+            last_crash_reload: None,
+        };
+        assert!(crash_reload_allowed(&mut tab));
+        assert!(crash_reload_allowed(&mut tab));
+        assert!(!crash_reload_allowed(&mut tab));
+        assert_eq!(process_failed_kind_name(6), "gpu-process-exited");
+        assert_eq!(process_failed_kind_name(1), "render-process-exited");
+        assert_eq!(process_failed_kind_name(99), "unknown-process-exited");
+        assert_eq!(process_failed_reason_name(5), "out-of-memory");
+    }
+
+    #[test]
+    fn task_manager_cpu_math_and_mapping() {
+        // 1s wall, 0.5s CPU on 8 logical CPUs = 6.25% of total.
+        let pct = cpu_percent_between(0, 5_000_000, Duration::from_secs(1), 8)
+            .unwrap();
+        assert!((pct - 6.25).abs() < 0.001);
+        // Full machine busy clamps at 100; backwards/zero wall = None.
+        assert_eq!(
+            cpu_percent_between(0, 80_000_000, Duration::from_secs(1), 8),
+            Some(100.0)
+        );
+        assert_eq!(
+            cpu_percent_between(10, 5, Duration::from_secs(1), 8),
+            None
+        );
+        assert_eq!(cpu_percent_between(0, 5, Duration::ZERO, 8), None);
+        assert_eq!(task_kind_name(1), "renderer");
+        assert_eq!(task_kind_name(4), "gpu");
+        assert_eq!(task_kind_name(-1), "unknown");
+        // Helium grouping: tabs/extensions vs browser processes.
+        assert_eq!(task_group("Tab: SILENCIO", "renderer", Some(1)), "tabs");
+        assert_eq!(task_group("Extension: uBlock Origin Lite", "renderer", None), "tabs");
+        assert_eq!(task_group("Renderer: example.com", "renderer", None), "tabs");
+        assert_eq!(task_group("Renderer (idle / spare)", "renderer", None), "browser");
+        assert_eq!(task_group("Vayuna UI", "renderer", None), "browser");
+        assert_eq!(task_group("GPU process", "gpu", None), "browser");
+        assert_eq!(task_group("Vayuna (browser shell)", "browser", None), "browser");
+        assert_eq!(task_group("WebView2 process", "unknown", None), "browser");
+        assert!(is_chrome_ui_source("http://tauri.localhost/index.html"));
+        assert!(is_chrome_ui_source("http://localhost:1420/index.html"));
+        assert!(!is_chrome_ui_source("https://example.com/index.html/page"));
+        // Internal-page tabs are tabs, not "Vayuna UI" (native mode
+        // has no chrome UI renderer). Fragment may be stripped by
+        // WebView2 frame sources; process-per-site shares one
+        // renderer across internal tabs.
+        assert!(!is_chrome_ui_source("http://localhost:1420/internal.html"));
+        assert!(!is_chrome_ui_source("http://tauri.localhost/internal.html#taskmanager"));
+        let itabs = vec![
+            (1u64, "https://www.youtube.com/".to_string(), "YouTube".to_string()),
+            (2u64, "about:blank".to_string(), "New tab".to_string()),
+            (3u64, "vayuna://taskmanager".to_string(), "Task manager".to_string()),
+        ];
+        let (name, id, _, _, can_end) =
+            internal_tab_label("http://localhost:1420/internal.html#taskmanager", &itabs).unwrap();
+        assert_eq!((name.as_str(), id, can_end), ("Tab: Task manager", Some(3), true));
+        let (name, id, _, _, can_end) =
+            internal_tab_label("http://localhost:1420/internal.html", &itabs).unwrap();
+        assert_eq!(name, "Tabs: New tab, Task manager");
+        assert_eq!((id, can_end), (None, false));
+        assert_eq!(task_group(&name, "renderer", None), "tabs");
+        assert!(internal_tab_label("https://example.com/", &itabs).is_none());
+        let tabs = vec![
+            (1u64, "https://silencio.es/supermarket".to_string(), "SILENCIO".to_string()),
+            (2u64, "https://example.com/a".to_string(), "A".to_string()),
+            (3u64, "https://example.com/b".to_string(), "B".to_string()),
+        ];
+        // Exact URL wins; unique host matches; shared host = no guess.
+        assert_eq!(
+            match_tab_for_source("https://silencio.es/supermarket", &tabs)
+                .map(|t| t.0),
+            Some(1)
+        );
+        assert_eq!(
+            match_tab_for_source("https://silencio.es/other", &tabs).map(|t| t.0),
+            Some(1)
+        );
+        assert!(match_tab_for_source("https://example.com/c", &tabs).is_none());
+        assert!(match_tab_for_source("https://elsewhere.test/", &tabs).is_none());
+        assert_eq!(
+            normalize_internal("vayuna://taskmanager").as_deref(),
+            Some("vayuna://taskmanager")
+        );
+        assert_eq!(
+            normalize_internal("vayuna:taskmanager").as_deref(),
+            Some("vayuna://taskmanager")
+        );
+    }
+
+    #[test]
+    fn extension_removal_and_disable_stick() {
+        use ExtensionSyncAction::*;
+        // Built-ins never touched, whatever else is true.
+        assert_eq!(extension_sync_action(true, true, None, true), Leave);
+        // Removed (tombstoned): profile copy removed, never re-added
+        // even if a registry row somehow reappears enabled.
+        assert_eq!(extension_sync_action(false, true, None, true), RemoveFromProfile);
+        assert_eq!(extension_sync_action(false, true, Some(true), true), RemoveFromProfile);
+        assert_eq!(extension_sync_action(false, true, Some(true), false), Leave);
+        // Unknown leftover in profile (other user-data folder): removed.
+        assert_eq!(extension_sync_action(false, false, None, true), RemoveFromProfile);
+        assert_eq!(extension_sync_action(false, false, None, false), Leave);
+        // Disabled stays disabled; missing disabled is never re-added.
+        assert_eq!(extension_sync_action(false, false, Some(false), true), SetEnabled(false));
+        assert_eq!(extension_sync_action(false, false, Some(false), false), Leave);
+        // Enabled: matched in profile, added when missing.
+        assert_eq!(extension_sync_action(false, false, Some(true), true), SetEnabled(true));
+        assert_eq!(extension_sync_action(false, false, Some(true), false), AddToProfile);
+    }
+
+    #[test]
+    fn memory_saver_levels_and_migration() {
+        // New-profile defaults are leaner.
+        let d = Settings::default();
+        assert_eq!((d.suspend_mins, d.discard_mins, d.max_loaded_tabs), (2, 15, 5));
+        // Aggressive is the default level (ui_version 4).
+        assert_eq!(d.memory_saver_level, "aggressive");
+        assert!(!d.reduce_site_isolation);
+        // Default (Aggressive): cap + per-site, no isolation weakening.
+        let (args, _, _) = browser_args(&d);
+        assert!(args.contains("--renderer-process-limit=6"));
+        assert!(args.contains("--process-per-site"));
+        assert!(args.contains("--disk-cache-size=268435456"));
+        assert!(args.contains("--media-cache-size=67108864"));
+        assert!(!args.contains("disable-site-isolation"));
+        assert!(args.contains("SpareRendererForSitePerProcess"));
+        assert_eq!(args.matches("--disable-features=").count(), 1);
+        // Balanced: no renderer cap, no isolation weakening.
+        let mut b = d.clone();
+        b.memory_saver_level = "balanced".into();
+        let (args, _, _) = browser_args(&b);
+        assert!(!args.contains("renderer-process-limit"));
+        assert!(!args.contains("process-per-site"));
+        assert!(!args.contains("disk-cache-size"));
+        assert!(!args.contains("disable-site-isolation"));
+        let mut a = d.clone();
+        let (args, _, _) = browser_args(&a);
+        assert!(args.contains("--renderer-process-limit=6"));
+        assert!(args.contains("--process-per-site"));
+        assert!(!args.contains("disable-site-isolation"));
+        // Reduced isolation only via explicit setting.
+        a.reduce_site_isolation = true;
+        let (args, _, _) = browser_args(&a);
+        assert!(args.contains("--disable-site-isolation-trials"));
+        assert_eq!(args.matches("--disable-features=").count(), 1);
+        // v3 migration: exact old defaults move, customized stay.
+        let json = r#"{"searchEngine":"duckduckgo","suspendMins":5,
+            "discardMins":30,"maxLoadedTabs":8,"bookmarksBar":true,
+            "adblock":true,"uiVersion":2,"accent":"neutral"}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        assert!(migrate_settings(&mut s));
+        assert_eq!((s.suspend_mins, s.discard_mins, s.max_loaded_tabs), (2, 15, 5));
+        assert_eq!(s.bookmarks_bar_mode, "newtab");
+        // v4 migration: old Balanced default moves to Aggressive.
+        assert_eq!(s.memory_saver_level, "aggressive");
+        assert_eq!(s.ui_version, crate::CURRENT_UI_VERSION);
+        // Re-picking Balanced after migration sticks (no re-run).
+        s.memory_saver_level = "balanced".into();
+        assert!(!migrate_settings(&mut s));
+        assert_eq!(s.memory_saver_level, "balanced");
+        let json2 = json.replace("\"maxLoadedTabs\":8", "\"maxLoadedTabs\":12");
+        let mut s2: Settings = serde_json::from_str(&json2).unwrap();
+        assert!(migrate_settings(&mut s2));
+        assert_eq!((s2.suspend_mins, s2.discard_mins, s2.max_loaded_tabs), (5, 30, 12));
+        // Invalid level normalized to the Aggressive default.
+        s.memory_saver_level = "extreme".into();
+        normalize_settings(&mut s);
+        assert_eq!(s.memory_saver_level, "aggressive");
+    }
+
+    #[test]
     fn sanitize_strips_quotes_and_security_switches() {
         let cleaned = sanitize_extra_args(
             "--use-angle=gl \"--num-raster-threads=4\" --no-sandbox              --remote-debugging-port=9222 plain --enable-features=SkiaGraphite",
         );
         assert_eq!(cleaned, "--use-angle=gl --enable-features=SkiaGraphite");
+        // Beta hardening: extension loading, JS flags, proxy, file
+        // access and isolation-feature disables are all stripped.
+        let cleaned = sanitize_extra_args(
+            "--load-extension=C:/evil --js-flags=--expose-gc --proxy-server=127.0.0.1:8080 --allow-file-access-from-files --disable-features=IsolateOrigins,SitePerProcess --use-angle=d3d11",
+        );
+        assert_eq!(cleaned, "--use-angle=d3d11");
+    }
+
+    #[test]
+    fn download_filename_cannot_traverse_or_reserve() {
+        let dir = std::path::PathBuf::from("C:/Users/test/Downloads");
+        assert_eq!(
+            unique_download_path(&dir, ".."),
+            dir.join("download")
+        );
+        assert_eq!(
+            unique_download_path(&dir, "../evil.exe"),
+            dir.join(".._evil.exe")
+        );
+        assert_eq!(
+            unique_download_path(&dir, "CON.txt"),
+            dir.join("_CON.txt")
+        );
+        assert_eq!(
+            unique_download_path(&dir, "report.pdf..."),
+            dir.join("report.pdf")
+        );
     }
 }

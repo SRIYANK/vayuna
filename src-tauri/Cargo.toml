@@ -1,6 +1,6 @@
 [package]
 name = "vayuna"
-version = "0.9.0"
+version = "1.0.0-beta.1"
 description = "Vayuna — a light, fast browser (Tauri 2 + Rust + WebView2)"
 authors = ["Sriyank"]
 edition = "2021"
@@ -36,7 +36,23 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Com",
     "Win32_Graphics_Gdi",
+    # Native-strip favicon decode (PNG/ICO/JPEG -> premultiplied BGRA).
+    "Win32_Graphics_Imaging",
     "Win32_UI_Shell",
+    # Ask-where-to-save download dialog (GetSaveFileNameW).
+    "Win32_UI_Controls_Dialogs",
+    # Built-in task manager (vayuna://taskmanager): per-process memory
+    # (GetProcessMemoryInfo), CPU times (GetProcessTimes), child-process
+    # enumeration fallback (Toolhelp snapshot).
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    # Native chrome system-theme detection (AppsUseLightTheme).
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+    # Copy extension ID from the native extensions menu.
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
 ] }
 
 [profile.dev]
@@ -47,10 +63,12 @@ debug = false
 
 [profile.release]
 # Fat LTO + single codegen unit: slower build, smaller/faster shell.
-# panic=abort: a panic in a command aborts instead of unwinding across
-# the Tauri/FFI boundary (unwinding there is not reliably catchable).
+# panic stays "unwind" (NOT abort): with abort, any thread/COM-callback
+# panic kills the whole browser and catch_unwind is a no-op. Unwind +
+# guarded() catch_unwind at COM callback boundaries keeps a renderer/
+# callback panic from taking the app down; cost is a slightly larger
+# binary, which is the right trade for a daily-driver browser.
 lto = "fat"
-panic = "abort"
 codegen-units = 1
 opt-level = 3
 strip = true

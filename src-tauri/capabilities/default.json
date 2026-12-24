@@ -1,6 +1,6 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "IPC access for chrome strips + side panel only (main + incognito). Content webviews (remote pages) deliberately get no capability, so web pages cannot invoke Vayuna commands.",
+  "description": "IPC access for chrome strips, side panel and internal-page tabs only (main + incognito windows; internal-* local-page content webviews). Remote content webviews deliberately get no capability, so web pages cannot invoke Vayuna commands.",
   "identifier": "default",
   "permissions": [
     "core:default"
@@ -8,7 +8,8 @@
   "webviews": [
     "chrome",
     "sidepanel",
-    "chrome-incognito-*"
+    "chrome-incognito-*",
+    "internal-*"
   ],
   "windows": [
     "main",
